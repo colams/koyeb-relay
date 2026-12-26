@@ -2,8 +2,8 @@
 
 Koyeb Web Service 端：在 443 上接受 WebSocket `/tunnel`，经 `X-Relay-Colams`（以及可选的 Bearer Token）鉴权、目标域名/端口校验和私网检查后，把 WebSocket 二进制帧还原成到目标服务器的原始 TCP 字节流。它不解密 TLS。
 
-- 在线文档/契约入口与使用示例：[docs/中继使用文档.md](../docs/中继使用文档.md)
-- 桌面端及内置 local-proxy：[desktop/README.md](../desktop/README.md)、[docs/本机代理实现文档.md](../docs/本机代理实现文档.md)
+- 在线文档/契约入口与使用示例：[docs/中继使用文档.md](docs/中继使用文档.md)
+- 协议 v1 单一契约：[docs/协议-v1-契约规范.md](docs/协议-v1-契约规范.md)、[protocol-v1.json](protocol-v1.json)
 
 ## 技术栈与目录
 
@@ -13,7 +13,7 @@ Koyeb Web Service 端：在 443 上接受 WebSocket `/tunnel`，经 `X-Relay-Col
 - Vitest；`npm run build` 通过 Nest CLI 输出 `dist/main.js`
 
 ~~~text
-relay/
+仓库根（原 relay/）
   src/main.ts                 读配置 → 创建 Nest → colams 门禁 → 文档 → 监听 0.0.0.0:$PORT
   src/app.module.ts           DynamicModule：controllers + RELAY_CONFIG + RelayService
   src/relay.service.ts        启动时把 TunnelHub.handleUpgrade 挂到 http.Server 的 'upgrade'
@@ -26,14 +26,13 @@ relay/
   src/host-policy.ts          主机名规范化与后缀白名单
   src/ip.ts                   公网 IP 判断（IPv4 + IPv6 + IPv4-mapped）
   src/logger.ts               一行一条 JSON 日志
-  test/*.spec.ts              Vitest：5 个文件、42 项测试
+  test/*.spec.ts              Vitest：5 个文件、46 项测试
   Dockerfile                  多阶段构建
 ~~~
 
 ## 本地运行
 
 ~~~bash
-cd relay
 npm ci
 npm run build
 RELAY_COLAMS='local-colams' PORT=8000 npm run start:prod
@@ -47,7 +46,7 @@ curl -sS http://127.0.0.1:8000/api-json | jq '.info.title'
 开发时可用 `npm run start:dev`。只有 `RELAY_COLAMS` 是建议设置的；不设 `RELAY_TOKEN` 时只靠 `X-Relay-Colams` 门禁。
 
 ~~~bash
-npm test               # 42 项，5 个文件，不需要外网
+npm test               # 46 项，5 个文件，不需要外网
 npm run typecheck      # tsc --noEmit（src + test）
 ~~~
 
@@ -68,7 +67,7 @@ npm run typecheck      # tsc --noEmit（src + test）
 
 **最小配置**：只设 `RELAY_COLAMS=<随机值>` 即可启动；请求带 `X-Relay-Colams: <同样的值>`。默认 `colams` 很弱，只适合当过滤误扫的门槛。
 
-> 桌面端注意：`desktop/src/main.ts` 只要 wsUrl 非空就认为 relay 已配置（是否走 Koyeb 由客户端自己决定）。`RELAY_TOKEN` 只有 relay 侧设置时才需要同步填到桌面界面；留空时请求不带 `Authorization`。桌面端只从环境变量读 `RELAY_COLAMS`（无界面字段），必须与 relay 一致。
+> 客户端注意：桌面端独立仓库中只要 wsUrl 非空就认为 relay 已配置。`RELAY_TOKEN` 只有 relay 侧设置时才需要同步填到桌面界面；留空时请求不带 `Authorization`。桌面端只从环境变量读 `RELAY_COLAMS`（无界面字段），必须与 relay 一致。
 
 内置参考清单（`src/config.ts` 的 `DEFAULT_ALLOWED_HOSTS`，需要收紧时复制到 `RELAY_ALLOWED_HOSTS` 使用；**不设置该变量时默认允许所有合法域名，本清单不自动生效**）：
 
@@ -95,7 +94,7 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 
 - 只有一份由 controller/DTO 装饰器生成的 OpenAPI 文档；Knife4j 读取同一份 `/api-json`。`RELAY_DOCS_ENABLED=false` 时这些路径不再挂载（404）。
 - OpenAPI 里声明了 `relay-token` HTTP Bearer securityScheme；`X-Relay-Colams` 没有作为 securityScheme 建模。Swagger UI 的 **Authorize** 只能设 Bearer，不会自动带 `X-Relay-Colams`。
-- **Swagger / Knife4j 的 Try it out 不能做 WebSocket Upgrade**：普通 HTTP 打到 `/tunnel` 时，带对 colams 才会得到 426。不带 colams 的 Try it out 会先被门禁拦成 403。真正调用请用「隧道协议」或 [docs/中继使用文档.md](../docs/中继使用文档.md) 里的 Node `ws` 示例。
+- **Swagger / Knife4j 的 Try it out 不能做 WebSocket Upgrade**：普通 HTTP 打到 `/tunnel` 时，带对 colams 才会得到 426。不带 colams 的 Try it out 会先被门禁拦成 403。真正调用请用「隧道协议」或 [docs/中继使用文档.md](docs/中继使用文档.md) 里的 Node `ws` 示例。
 - 因 `@All()` 会把 `/tunnel` 展开成 7 个 HTTP method；它们都只是 426 的文档化视图，不影响 WebSocket 入口。
 
 ## 隧道协议 v1
@@ -129,7 +128,7 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 | `HANDSHAKE_TIMEOUT` | Upgrade 后 10s 内没有 `connect` 首帧 | 1008 |
 | `NOT_CONNECTED` | 收到 `connected` 之前发了数据帧 | 1002 |
 | `UNEXPECTED_TEXT` | `connected` 之后发了文本帧（只允许二进制帧） | 1002 |
-| `BACKPRESSURE` | client → 目标待写队列超过 1 MiB（与 Cloudflare Workers 版错误码一致） | 1013 |
+| `BACKPRESSURE` | client → 目标待写队列超过 1 MiB（与协议 v1 契约一致） | 1013 |
 | `TARGET_ERROR` | 建连后目标侧 socket 出错 | 1011 |
 | `INTERNAL_ERROR` | 未预期的服务端错误 | 1011 |
 
@@ -176,18 +175,18 @@ Koyeb 会注入 `$PORT`；`src/main.ts` 监听 `0.0.0.0:$PORT`。`Dockerfile` �
 | Koyeb 配置项 | 值 |
 | --- | --- |
 | Builder | **Dockerfile** |
-| Work directory | **`relay`**（必须覆盖；不要留在仓库根） |
+| Work directory | `/`（默认即可；仓库根就是 relay 服务） |
 | Dockerfile path | `Dockerfile`（相对 Work directory） |
 | Port / protocol | `8000` / HTTP |
 | Route | `/` → 8000 |
 | Health check | HTTP GET `/healthz` |
 | Environment | `RELAY_COLAMS=<随机值>`（另可设 `RELAY_TOKEN`、`RELAY_ALLOWED_HOSTS` 供桌面端/收紧域名） |
 
-**这是最容易失败的一步**：仓库根没有 Dockerfile 也没有 package.json；Work directory 留在 `/` 时，日志往往停在 clone 后的 `HEAD is now at ...` 就直接 `Build failed`。默认 Buildpack 也不行。用 GitHub 集成时必须选 Dockerfile builder 并把 Work directory 指向 `relay`。
+仓库根自带 `Dockerfile` 与 `package.json`，Koyeb 选 Dockerfile builder 即可；不要选默认 Buildpack。
 
 环境变量的 **Name** 必须是 `RELAY_COLAMS`，不是 `x-relay-colams`。`x-relay-colams` 是 HTTP Header 名；Koyeb 会以 `must be a valid environment variable name` 拒绝含连字符的变量名。
 
-### 用 Koyeb CLI 直接上传 `relay/` 目录
+### 用 Koyeb CLI 直接上传当前目录
 
 ~~~bash
 brew install koyeb/tap/koyeb
@@ -200,7 +199,7 @@ openssl rand -hex 24 > ~/.config/koyeb-proxy/relay-colams
 koyeb secrets create relaycolams --value-from-stdin < ~/.config/koyeb-proxy/relay-colams
 
 # 当前服务为 colams/relay；region 例如 was / fra
-koyeb deploy ./relay colams/relay \\
+koyeb deploy . colams/relay \\
   --type web \\
   --archive-builder docker \\
   --regions was \\
@@ -211,7 +210,7 @@ koyeb deploy ./relay colams/relay \\
   --wait
 ~~~
 
-- CLI 上传的目录就是构建上下文，所以用 `./relay`，不需要 Work directory 覆盖。
+- CLI 上传的目录就是构建上下文，所以在仓库根执行 `koyeb deploy .`，不需要 Work directory 覆盖。
 - 如要用桌面端：另建一个 `RELAY_TOKEN` secret（例如 `koyeb secrets create relaytoken ...`），并在 deploy 时加 `--env 'RELAY_TOKEN={{secret.relaytoken}}'`；桌面界面填同一个 token（relay 不设 `RELAY_TOKEN` 时桌面端可留空）。
 - 免费/旧 Starter 只能选 FRA / WAS；付费区域先测延迟。
 - 文档默认开启；不需要在线文档时设 `RELAY_DOCS_ENABLED=false`。
@@ -244,9 +243,9 @@ curl -sS "$BASE/api-json" | jq '.info, (.paths | keys)'   # 含 /healthz 与 /tu
 
 ## 已知问题（审计）
 
-审计发现的两个 relay 运行时缺陷已于 2026-12-26 修复（详见 [docs/relay-审计报告-2026-12-22.md](../docs/relay-审计报告-2026-12-22.md)）：
+审计发现的两个 relay 运行时缺陷已于 2026-12-26 修复（详见 [docs/relay-审计报告-2026-12-22.md](docs/relay-审计报告-2026-12-22.md)）：
 
 - **F1（高，已修）**：`RelayService.beforeApplicationShutdown` 在 Nest `dispose()` 之前关闭全部隧道并发 1001，另有 2s close 握手兜底与 3s `closeAllConnections()` 强制定时器；实测 SIGTERM 后 7ms 退出且客户端收到 1001。
 - **F2（中，已修）**：client → 目标背压改为队列化写入 + `drain` 冲刷，不再调用 `ws.pause()`，pong 与控制帧可读；队列超 1 MiB 时以 `BACKPRESSURE` / 1013 关闭。
 
-复现与回归脚本见 [docs/relay-audit-repro/README.md](../docs/relay-audit-repro/README.md)。
+复现与回归脚本见 [docs/relay-audit-repro/README.md](docs/relay-audit-repro/README.md)。

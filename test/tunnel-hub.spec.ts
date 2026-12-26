@@ -666,20 +666,28 @@ test('F2 回归：持续 client→target 背压下不暂停 WS，pong 可读、�
 });
 
 test('F2 防护：client→target 待写队列超限时返回 BACKPRESSURE / 1013', async () => {
-  const pausedSockets = new Set<net.Socket>();
-  const targetServer = net.createServer({ pauseOnConnect: true }, (socket) => {
-    pausedSockets.add(socket);
-    socket.on('error', () => {});
-  });
-  await new Promise<void>((resolve) => targetServer.listen(0, '127.0.0.1', resolve));
-  cleanups.push(async () => {
-    for (const socket of pausedSockets) socket.destroy();
-    await new Promise<void>((resolve) => targetServer.close(() => resolve()));
-  });
-  const targetPort = (targetServer.address() as AddressInfo).port;
+  // 用确定性的「永不 drain」目标 socket，避免依赖被暂停 TCP 内核缓冲偶然写满导致测试偶发失败。
+  const { EventEmitter } = await import('node:events');
+  const makeBlockedSocket = (): net.Socket => {
+    const emitter = new EventEmitter();
+    const socket = {
+      ...emitter,
+      on: emitter.on.bind(emitter),
+      once: emitter.once.bind(emitter),
+      off: emitter.off.bind(emitter),
+      emit: emitter.emit.bind(emitter),
+      destroyed: false,
+      setNoDelay: () => {},
+      isPaused: () => true,
+      resume: () => {},
+      write: () => false,
+      destroy: () => { socket.destroyed = true; },
+    } as unknown as net.Socket;
+    return socket;
+  };
   const relay = await startRelay({
     lookup: publicLookup,
-    connectTcp: async () => net.connect({ host: '127.0.0.1', port: targetPort }),
+    connectTcp: async () => makeBlockedSocket(),
     limits: { ...LIMITS, pingIntervalMs: 1000, handshakeTimeoutMs: 1000, clientQueueLimitBytes: 64 * 1024 },
   });
   const ws = await openAuthorized(relay.wsUrl);
