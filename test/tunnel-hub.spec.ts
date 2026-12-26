@@ -681,7 +681,7 @@ test('F2 防护：client→target 待写队列超限时返回 BACKPRESSURE / 101
       isPaused: () => true,
       resume: () => {},
       write: () => false,
-      destroy: () => { socket.destroyed = true; },
+      destroy: () => { (socket as unknown as { destroyed: boolean }).destroyed = true; },
     } as unknown as net.Socket;
     return socket;
   };
