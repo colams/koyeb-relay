@@ -1,0 +1,88 @@
+{
+  "name": "relay-unified-tunnel",
+  "path": "/tunnel",
+  "colamsHeader": "x-relay-colams",
+  "defaultColams": "colams",
+  "perMessageDeflate": false,
+  "headerBytes": 4,
+  "streamIdMin": 1,
+  "streamIdMax": 4294967295,
+  "maxPayloadBytes": 32768,
+  "maxMessageBytes": 32772,
+  "maxStreamsPerConnection": 64,
+  "handshakeTimeoutMs": 10000,
+  "connectTimeoutMs": 15000,
+  "pingIntervalMs": 25000,
+  "wsHighWaterBytes": 1048576,
+  "wsLowWaterBytes": 262144,
+  "wsSendHighWaterBytes": 1048576,
+  "wsSendLowWaterBytes": 262144,
+  "maxAddressesPerHost": 16,
+  "defaultAllowedPorts": [
+    443,
+    80
+  ],
+  "defaultMaxConns": 64,
+  "defaultMaxStreams": 256,
+  "defaultMaxStreamsPerIp": 128,
+  "firstAddressBudgetRatio": 0.6,
+  "shutdownCloseCode": 1001,
+  "closeHandshakeFallbackMs": 2000,
+  "messageTooBigCloseCode": 1009,
+  "sessionHeader": "x-relay-session",
+  "maxSessionIdLength": 128,
+  "clientOpenTimeoutMs": 20000,
+  "clientIdleCloseMs": 60000,
+  "clientStreamQueueHighWaterBytes": 1048576,
+  "clientStreamQueueMaxBytes": 2097152,
+  "clientConnectionQueueHighWaterBytes": 1048576,
+  "maxConnectionsPerKey": 4,
+  "closeCodes": {
+    "normal": 1000,
+    "goingAway": 1001,
+    "protocolError": 1002,
+    "policyViolation": 1008,
+    "messageTooBig": 1009,
+    "internalError": 1011
+  },
+  "streamErrorCodes": [
+    "HOST_NOT_ALLOWED",
+    "PORT_NOT_ALLOWED",
+    "DNS_FAILED",
+    "PRIVATE_ADDRESS",
+    "CONNECT_TIMEOUT",
+    "CONNECT_FAILED",
+    "NOT_CONNECTED",
+    "TARGET_ERROR",
+    "BACKPRESSURE",
+    "STREAM_EXISTS",
+    "STREAM_LIMIT",
+    "INTERNAL_ERROR"
+  ],
+  "connectionErrorCodes": [
+    "INVALID_JSON",
+    "INVALID_MESSAGE",
+    "HANDSHAKE_TIMEOUT",
+    "INTERNAL_ERROR"
+  ],
+  "connectionErrorCloseCodes": {
+    "INVALID_JSON": 1002,
+    "INVALID_MESSAGE": 1002,
+    "HANDSHAKE_TIMEOUT": 1008,
+    "INTERNAL_ERROR": 1011
+  },
+  "exemptPaths": [
+    "/healthz",
+    "/api",
+    "/api-json",
+    "/api-yaml",
+    "/doc.html",
+    "/services.json",
+    "/favicon.ico",
+    "/robots.txt"
+  ],
+  "exemptPathPrefixes": [
+    "/api/",
+    "/assets/"
+  ]
+}

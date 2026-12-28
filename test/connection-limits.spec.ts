@@ -51,3 +51,33 @@ test('ConnectionLimiter: 每分钟建连速率窗口与跨窗口恢复', () => {
   assert.equal(next.ok, true);
   if (next.ok) next.release();
 });
+
+test('ConnectionLimiter: 大量不同 IP 的速率窗口会被过期清理，不依赖是否触发限流', () => {
+  let now = 10_000_000;
+  const limiter = new ConnectionLimiter({ maxConnsPerIp: 0, ratePerMinute: 100, now: () => now });
+  for (let i = 0; i < 6000; i += 1) {
+    const acquired = limiter.tryAcquire('198.51.' + Math.floor(i / 250) + '.' + (i % 250 + 1));
+    assert.equal(acquired.ok, true);
+    if (acquired.ok) acquired.release();
+  }
+  assert.equal(limiter.trackedRateWindows, 6000);
+  now += 60_000 + 10_000;
+  const after = limiter.tryAcquire('203.0.113.250');
+  assert.equal(after.ok, true);
+  if (after.ok) after.release();
+  // 旧窗口全部过期并被一次扫描清掉，只剩本次新窗口。
+  assert.equal(limiter.trackedRateWindows, 1);
+});
+
+test('ConnectionLimiter: 速率窗口 Map 有硬上限，海量不同 IP 不会无限增长', () => {
+  const now = 20_000_000;
+  const limiter = new ConnectionLimiter({ maxConnsPerIp: 0, ratePerMinute: 1000, now: () => now });
+  for (let i = 0; i < 51_000; i += 1) {
+    const octet = Math.floor(i / 250) % 250;
+    const acquired = limiter.tryAcquire('10.' + octet + '.' + Math.floor(i / 65536) + '.' + (i % 250 + 1));
+    assert.equal(acquired.ok, true);
+    if (acquired.ok) acquired.release();
+  }
+  assert.ok(limiter.trackedRateWindows <= 50_000, '窗口条目应受硬上限约束');
+  assert.ok(limiter.trackedRateWindows > 0);
+});

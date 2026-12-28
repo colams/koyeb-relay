@@ -29,6 +29,8 @@ const config: RelayConfig = {
   egressCheckUrl: '',
   egressCheckMethod: 'GET',
   maxConnsPerIp: 0,
+  maxStreams: 0,
+  maxStreamsPerIp: 0,
   connectRatePerMinute: 0,
   trustProxyHops: 0,
   egressProxies: [],
@@ -151,8 +153,8 @@ describe('NestJS relay HTTP + Swagger/Knife4j', () => {
     const message = new Promise<string>((resolve) => {
       ws.once('message', (data) => resolve(data.toString()));
     });
-    ws.send(JSON.stringify({ type: 'connect', host: 'evil.com', port: 443 }));
-    expect(JSON.parse(await message)).toMatchObject({ type: 'error', code: 'HOST_NOT_ALLOWED' });
+    ws.send(JSON.stringify({ type: 'open', id: 1, host: 'evil.com', port: 443 }));
+    expect(JSON.parse(await message)).toMatchObject({ type: 'error', id: 1, code: 'HOST_NOT_ALLOWED' });
     ws.terminate();
   });
 
@@ -184,7 +186,7 @@ describe('活动 WebSocket 下的优雅退出（F1 回归）', () => {
     return { app, wsUrl: `ws://127.0.0.1:${address.port}/tunnel` };
   }
 
-  it('未发 connect 的活动 WS：app.close() 限时完成且客户端收到 1001', async () => {
+  it('未发 open 的活动 WS：app.close() 限时完成且客户端收到 1001', async () => {
     const { app, wsUrl } = await startApp();
     const ws = new WebSocket(wsUrl, { headers: { 'X-Relay-Colams': shutdownConfig.colams } });
     await once(ws, 'open');
@@ -204,7 +206,7 @@ describe('活动 WebSocket 下的优雅退出（F1 回归）', () => {
     ws.terminate();
   });
 
-  it('已 connected 的隧道：app.close() 限时完成且客户端收到 1001', async () => {
+  it('已 opened 的流：app.close() 限时完成且客户端收到 1001', async () => {
     const echo = net.createServer((socket) => { socket.on('data', (chunk) => socket.write(chunk)); });
     await new Promise<void>((resolve) => echo.listen(0, '127.0.0.1', resolve));
     const echoPort = (echo.address() as AddressInfo).port;
@@ -221,9 +223,9 @@ describe('活动 WebSocket 下的优雅退出（F1 回归）', () => {
 
     const ws = new WebSocket(wsUrl, { headers: { 'X-Relay-Colams': shutdownConfig.colams } });
     await once(ws, 'open');
-    const connected = once(ws, 'message') as Promise<[Buffer]>;
-    ws.send(JSON.stringify({ type: 'connect', host: 'www.qq.com', port: 443 }));
-    expect(JSON.parse((await connected)[0].toString()).type).toBe('connected');
+    const opened = once(ws, 'message') as Promise<[Buffer]>;
+    ws.send(JSON.stringify({ type: 'open', id: 1, host: 'www.qq.com', port: 443 }));
+    expect(JSON.parse((await opened)[0].toString())).toMatchObject({ type: 'opened', id: 1 });
 
     const closed = once(ws, 'close') as Promise<[number, Buffer]>;
     const started = Date.now();

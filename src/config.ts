@@ -8,15 +8,15 @@ export interface RelayLimits {
   connectTimeoutMs: number;
   pingIntervalMs: number;
   maxPayloadBytes: number;
+  /** 协议层：一条连接内所有流共享的 client→target 待写字节上限；超限只结束触发流（BACKPRESSURE）。 */
   wsHighWaterBytes: number;
-  wsLowWaterBytes: number;
-  /** client→target 的待写队列上限；超限以 BACKPRESSURE / 1013 关闭，避免无限堆积。 */
-  clientQueueLimitBytes: number;
+  /** Node 实现：target→client 方向 ws.bufferedAmount 达到该值时暂停读取该目标 socket。 */
+  wsSendHighWaterBytes: number;
+  /** Node 实现：target→client 方向 ws.bufferedAmount 降到该值以下后恢复读取目标 socket。 */
+  wsSendLowWaterBytes: number;
+  /** 单条 WebSocket 连接内同时活动（opening + open）的流上限（协议常量）。 */
+  maxStreamsPerConnection: number;
   maxAddressesPerHost: number;
-  /** awaiting_connect 阶段的 WebSocket ping 保活间隔；0 表示关闭池保活。 */
-  poolPingIntervalMs: number;
-  /** awaiting_connect 阶段的绝对最大存活时长，防止仅靠 pong 无限占用连接。 */
-  awaitingMaxLifetimeMs: number;
 }
 
 /** 协议层与资源限制常量。connectTimeoutMs 15s：跨境 DNS+TCP 建连实测 3–10s，留足缓冲避免擦边超时。 */
@@ -26,11 +26,10 @@ export const LIMITS: RelayLimits = Object.freeze({
   pingIntervalMs: 25_000,
   maxPayloadBytes: 32 * 1024,
   wsHighWaterBytes: 1024 * 1024,
-  wsLowWaterBytes: 256 * 1024,
-  clientQueueLimitBytes: 1024 * 1024,
+  wsSendHighWaterBytes: 1024 * 1024,
+  wsSendLowWaterBytes: 256 * 1024,
+  maxStreamsPerConnection: 64,
   maxAddressesPerHost: 16,
-  poolPingIntervalMs: 5_000,
-  awaitingMaxLifetimeMs: 5 * 60_000,
 });
 
 export interface RelayConfig {
@@ -51,6 +50,10 @@ export interface RelayConfig {
   egressCheckMethod: 'GET' | 'POST';
   /** 每个客户端 IP 的最大活动连接数；0 = 不限制。 */
   maxConnsPerIp: number;
+  /** 全局最大活动流数（opening + open，跨所有 WebSocket）；0 = 不限制。 */
+  maxStreams: number;
+  /** 每个客户端 IP 的最大活动流数（opening + open）；0 = 不限制。 */
+  maxStreamsPerIp: number;
   /** 每个客户端 IP 每分钟最大升级尝试数；0 = 不限制。 */
   connectRatePerMinute: number;
   /** 信任的反向代理层数（从 X-Forwarded-For 右侧数）；0 = 仅使用 socket 地址。 */
@@ -67,6 +70,8 @@ export interface RelayConfig {
 export const RELAY_CONFIG = Symbol('RELAY_CONFIG');
 
 export const DEFAULT_MAX_CONNS = 64;
+export const DEFAULT_MAX_STREAMS = 256;
+export const DEFAULT_MAX_STREAMS_PER_IP = 128;
 export const DEFAULT_ALLOWED_PORTS = '443,80';
 export const DEFAULT_COLAMS = 'colams';
 
@@ -175,6 +180,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
   }
 
   const maxConnsPerIp = parseNonNegativeInt(env.RELAY_MAX_CONNS_PER_IP, 'RELAY_MAX_CONNS_PER_IP', 32, 100000);
+  // 统一多路复用后，一条 WebSocket 最多承载 64 条流：连接限流保持不变，另加全局 / 每 IP 活动流配额。
+  const maxStreams = parseNonNegativeInt(env.RELAY_MAX_STREAMS, 'RELAY_MAX_STREAMS', DEFAULT_MAX_STREAMS, 100000);
+  const maxStreamsPerIp = parseNonNegativeInt(
+    env.RELAY_MAX_STREAMS_PER_IP,
+    'RELAY_MAX_STREAMS_PER_IP',
+    DEFAULT_MAX_STREAMS_PER_IP,
+    100000,
+  );
   const connectRatePerMinute = parseNonNegativeInt(
     env.RELAY_CONNECT_RATE_PER_MINUTE,
     'RELAY_CONNECT_RATE_PER_MINUTE',
@@ -236,6 +249,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): RelayConfig {
     egressCheckUrl,
     egressCheckMethod: egressCheckMethodRaw,
     maxConnsPerIp,
+    maxStreams,
+    maxStreamsPerIp,
     connectRatePerMinute,
     trustProxyHops,
     egressProxies,

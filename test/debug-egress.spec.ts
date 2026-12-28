@@ -31,6 +31,8 @@ function makeConfig(overrides: Partial<RelayConfig> = {}): RelayConfig {
     egressCheckUrl: '',
     egressCheckMethod: 'GET',
     maxConnsPerIp: 0,
+    maxStreams: 0,
+    maxStreamsPerIp: 0,
     connectRatePerMinute: 0,
     trustProxyHops: 0,
     egressProxies: [],

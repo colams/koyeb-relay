@@ -105,6 +105,7 @@ describe('区域网关 HTTP / Upgrade 转发', () => {
       port: 0, token: '', colams: COLAMS, allowedHosts: ['qq.com'], allowedPorts: new Set([443, 80]), maxConns: 20,
       logLevel: 'silent', docsEnabled: false, debugEnabled: false, egressCheckUrl: '', egressCheckMethod: 'GET',
       maxConnsPerIp: 0, connectRatePerMinute: 0, trustProxyHops: 1, egressProxies: [], egressProxyHosts: null,
+      maxStreams: 0, maxStreamsPerIp: 0,
       regionRouting,
     };
     const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(config)] }).compile();

@@ -19,6 +19,8 @@ test('loadConfig: 读取必需变量，端口列表与并发数有默认值', ()
   assert.equal(config.logLevel, 'info');
   assert.equal(config.docsEnabled, true);
   assert.equal(config.maxConnsPerIp, 32);
+  assert.equal(config.maxStreams, 256);
+  assert.equal(config.maxStreamsPerIp, 128);
   assert.equal(config.connectRatePerMinute, 120);
   assert.equal(config.trustProxyHops, 1);
   assert.deepEqual(config.egressProxies, []);
@@ -102,18 +104,21 @@ test('parsePortList: 只接受逗号分隔的 1–65535 整数', () => {
   assert.throws(() => parsePortList('http'), /端口/);
 });
 
-test('限制常量符合 README 的 15s 连接超时与 16–32 KiB 帧设计', () => {
+test('限制常量符合统一协议契约（32 KiB 帧、64 流、15s 连接超时）', () => {
   assert.equal(LIMITS.connectTimeoutMs, 15_000);
   assert.equal(LIMITS.maxPayloadBytes, 32 * 1024);
+  assert.equal(LIMITS.maxStreamsPerConnection, 64);
+  assert.equal(LIMITS.wsHighWaterBytes, 1024 * 1024);
+  assert.equal(LIMITS.wsSendLowWaterBytes, 256 * 1024);
   assert.ok(LIMITS.pingIntervalMs >= 20_000 && LIMITS.pingIntervalMs <= 30_000);
-  assert.equal(LIMITS.poolPingIntervalMs, 5_000);
-  assert.equal(LIMITS.awaitingMaxLifetimeMs, 5 * 60_000);
 });
 
 test('loadConfig: 每 IP 限流、出口代理与区域路由配置解析', () => {
   const config = loadConfig({
     RELAY_COLAMS: 'c',
     RELAY_MAX_CONNS_PER_IP: '5',
+    RELAY_MAX_STREAMS: '300',
+    RELAY_MAX_STREAMS_PER_IP: '40',
     RELAY_CONNECT_RATE_PER_MINUTE: '0',
     RELAY_TRUST_PROXY_HOPS: '0',
     RELAY_EGRESS_PROXIES: 'http://user:pass@proxy1.example.com:3128,http://proxy2.example.com:8080',
@@ -122,6 +127,8 @@ test('loadConfig: 每 IP 限流、出口代理与区域路由配置解析', () =
     RELAY_REGION_PARAM: 'reg',
   });
   assert.equal(config.maxConnsPerIp, 5);
+  assert.equal(config.maxStreams, 300);
+  assert.equal(config.maxStreamsPerIp, 40);
   assert.equal(config.connectRatePerMinute, 0);
   assert.equal(config.trustProxyHops, 0);
   assert.equal(config.egressProxies.length, 2);
@@ -138,6 +145,8 @@ test('loadConfig: 每 IP 限流、出口代理与区域路由配置解析', () =
 
 test('loadConfig: 非法限流、出口代理与区域路由配置抛错且不泄露凭据', () => {
   assert.throws(() => loadConfig({ RELAY_COLAMS: 'c', RELAY_MAX_CONNS_PER_IP: '-1' }), /RELAY_MAX_CONNS_PER_IP/);
+  assert.throws(() => loadConfig({ RELAY_COLAMS: 'c', RELAY_MAX_STREAMS: '-1' }), /RELAY_MAX_STREAMS/);
+  assert.throws(() => loadConfig({ RELAY_COLAMS: 'c', RELAY_MAX_STREAMS_PER_IP: 'many' }), /RELAY_MAX_STREAMS_PER_IP/);
   assert.throws(() => loadConfig({ RELAY_COLAMS: 'c', RELAY_CONNECT_RATE_PER_MINUTE: 'many' }), /RELAY_CONNECT_RATE_PER_MINUTE/);
   assert.throws(() => loadConfig({ RELAY_COLAMS: 'c', RELAY_TRUST_PROXY_HOPS: '11' }), /RELAY_TRUST_PROXY_HOPS/);
   assert.throws(() => loadConfig({ RELAY_COLAMS: 'c', RELAY_EGRESS_PROXIES: 'https://proxy.example.com:443' }), /只支持 http/);

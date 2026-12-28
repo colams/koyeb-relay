@@ -24,11 +24,26 @@ test('Metrics: Prometheus 文本输出含 HELP/TYPE、排序标签与转义', ()
   expect(() => metrics.inc('missing_total')).toThrow();
 });
 
+test('Metrics: 单标签/空标签快速路径与多标签通用路径输出一致', () => {
+  const metrics = new Metrics();
+  metrics.register('t_total', 'counter', 't');
+  metrics.register('u_total', 'counter', 'u');
+  for (let i = 0; i < 1000; i += 1) metrics.inc('t_total', { direction: 'client_to_target' });
+  metrics.inc('t_total', { z: '1', a: '2' });
+  metrics.inc('u_total');
+  metrics.set('u_total', {}, 5);
+  const text = metrics.render();
+  expect(text).toContain('t_total{direction="client_to_target"} 1000');
+  expect(text).toContain('t_total{a="2",z="1"} 1');
+  expect(text).toContain('u_total 5');
+});
+
 test('GET /metrics：需要 X-Relay-Colams，返回 Prometheus 文本', async () => {
   const config: RelayConfig = {
     port: 0, token: '', colams: 'metrics-colams', allowedHosts: ['qq.com'], allowedPorts: new Set([443]), maxConns: 10,
     logLevel: 'silent', docsEnabled: false, debugEnabled: false, egressCheckUrl: '', egressCheckMethod: 'GET',
     maxConnsPerIp: 0, connectRatePerMinute: 0, trustProxyHops: 0, egressProxies: [], egressProxyHosts: null,
+    maxStreams: 0, maxStreamsPerIp: 0,
     regionRouting: { param: 'region', routes: {} },
   };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule.forRoot(config)] }).compile();

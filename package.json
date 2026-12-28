@@ -9,6 +9,8 @@
   },
   "scripts": {
     "build": "nest build",
+    "bench": "node scripts/load-bench.mjs",
+    "contract:check": "node scripts/check-relay-contract.mjs",
     "start": "nest start",
     "start:dev": "nest start --watch",
     "start:prod": "node dist/main.js",

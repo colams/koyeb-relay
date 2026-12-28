@@ -17,28 +17,39 @@ import { createLogger } from '../infra/logger.js';
 import type { AppLogger, LogFields, LogLevel } from '../infra/logger.js';
 import { Metrics } from '../infra/metrics.js';
 import { forwardUpgrade, resolveRegion } from '../gateway/region-router.js';
+import { MAX_STREAM_ID, STREAM_HEADER_BYTES, decodeDataFrame, encodeDataFrame, isValidStreamId } from './frames.js';
 
-/** 协议 v1 错误码到 WebSocket close code 的唯一映射（与 protocol-v1.json 的 errorCodes 对齐）。 */
-export const ERROR_CLOSE_CODES = {
-  HOST_NOT_ALLOWED: 1008,
-  PORT_NOT_ALLOWED: 1008,
-  DNS_FAILED: 1008,
-  PRIVATE_ADDRESS: 1008,
-  CONNECT_TIMEOUT: 1008,
-  CONNECT_FAILED: 1008,
-  HANDSHAKE_TIMEOUT: 1008,
-  INVALID_MESSAGE: 1002,
+/** 连接级错误码到 WebSocket close code 的映射（与 protocol.json 的 connectionErrorCloseCodes 对齐）。 */
+export const CONNECTION_ERROR_CLOSE_CODES = {
   INVALID_JSON: 1002,
-  NOT_CONNECTED: 1002,
-  UNEXPECTED_TEXT: 1002,
-  TARGET_ERROR: 1011,
+  INVALID_MESSAGE: 1002,
+  HANDSHAKE_TIMEOUT: 1008,
   INTERNAL_ERROR: 1011,
-  BACKPRESSURE: 1013,
 } as const;
 
-export type TunnelErrorCode = keyof typeof ERROR_CLOSE_CODES;
+export type ConnectionErrorCode = keyof typeof CONNECTION_ERROR_CLOSE_CODES;
 
-/** 正常关停使用的 close code；见协议规范「其它关闭码」。 */
+/** 流级错误码：只结束对应流，不关闭 WebSocket（与 protocol.json 的 streamErrorCodes 对齐）。 */
+export const STREAM_ERROR_CODES = [
+  'HOST_NOT_ALLOWED',
+  'PORT_NOT_ALLOWED',
+  'DNS_FAILED',
+  'PRIVATE_ADDRESS',
+  'CONNECT_TIMEOUT',
+  'CONNECT_FAILED',
+  'NOT_CONNECTED',
+  'TARGET_ERROR',
+  'BACKPRESSURE',
+  'STREAM_EXISTS',
+  'STREAM_LIMIT',
+  'INTERNAL_ERROR',
+] as const;
+
+export type StreamErrorCode = (typeof STREAM_ERROR_CODES)[number];
+
+/** 入站消息超过协议上限时的 close code（不发 error 帧）。 */
+export const MESSAGE_TOO_BIG_CLOSE_CODE = 1009;
+/** 正常关停使用的 close code。 */
 export const SHUTDOWN_CLOSE_CODE = 1001;
 /** 服务端发起 close 后等待对端完成 close 握手的兜底时长。 */
 export const CLOSE_HANDSHAKE_FALLBACK_MS = 2000;
@@ -47,7 +58,7 @@ export const FIRST_ADDRESS_BUDGET_RATIO = 0.6;
 /** 可选会话粘性标识 Header；同一 sessionId 会选到同一上游出口代理。 */
 export const SESSION_HEADER = 'x-relay-session';
 export const MAX_SESSION_ID_LENGTH = 128;
-const SESSION_ID_RE = new RegExp(`^[\\x21-\\x7e]{1,${MAX_SESSION_ID_LENGTH}}$`);
+const SESSION_ID_RE = new RegExp('^[\\x21-\\x7e]{1,' + MAX_SESSION_ID_LENGTH + '}$');
 
 export type LookupRecord = { address: string; family?: number };
 export type LookupFn = (
@@ -77,11 +88,29 @@ export interface TunnelHub {
   closeConnections(): void;
 }
 
+interface StreamState {
+  id: number;
+  host: string;
+  port: number;
+  state: 'opening' | 'open' | 'closed';
+  socket: net.Socket | null;
+  /** 尚未交给 socket.write 的待发帧。 */
+  queue: Buffer[];
+  /** queue 中尚未提交的字节数。 */
+  queuedBytes: number;
+  drainWaiting: boolean;
+  /** 已提交给 socket.write、尚待回调的字节释放函数。 */
+  pendingReleases: Set<() => void>;
+  startedAt: number;
+}
+
 function registerHubMetrics(metrics: Metrics): void {
   metrics.register('relay_connections_total', 'counter', 'Accepted WebSocket tunnel connections');
   metrics.register('relay_connections_active', 'gauge', 'Currently active WebSocket tunnel connections');
+  metrics.register('relay_streams_total', 'counter', 'Accepted target streams across tunnel connections');
+  metrics.register('relay_streams_active', 'gauge', 'Currently active target streams (opening + open)');
   metrics.register('relay_upgrade_rejections_total', 'counter', 'Rejected WebSocket upgrade requests by reason');
-  metrics.register('relay_tunnel_errors_total', 'counter', 'Tunnel errors by protocol error code');
+  metrics.register('relay_tunnel_errors_total', 'counter', 'Tunnel protocol errors by code');
   metrics.register('relay_bytes_total', 'counter', 'Relayed bytes by direction');
   metrics.register('relay_dns_lookups_total', 'counter', 'DNS lookups by result');
   metrics.register('relay_connect_attempts_total', 'counter', 'Target TCP/IP connect attempts by result');
@@ -89,6 +118,7 @@ function registerHubMetrics(metrics: Metrics): void {
   metrics.register('relay_backpressure_events_total', 'counter', 'Backpressure events by kind');
   metrics.register('relay_egress_proxy_connections_total', 'counter', 'Egress proxy CONNECT attempts by result');
   metrics.set('relay_connections_active', {}, 0);
+  metrics.set('relay_streams_active', {}, 0);
 }
 
 function normalizeSessionId(value: unknown): string | null {
@@ -202,11 +232,11 @@ function rejectUpgrade(socket: Duplex, status: number, extraHeaders: Record<stri
   if (socket.destroyed) return;
   const body = (STATUS_REASONS[status] ?? 'Error') + '\n';
   const lines = [
-    `HTTP/1.1 ${status} ${STATUS_REASONS[status] ?? 'Error'}`,
-    ...Object.entries(extraHeaders).map(([name, value]) => `${name}: ${value}`),
+    'HTTP/1.1 ' + status + ' ' + (STATUS_REASONS[status] ?? 'Error'),
+    ...Object.entries(extraHeaders).map(([name, value]) => name + ': ' + value),
     'Connection: close',
     'Content-Type: text/plain; charset=utf-8',
-    `Content-Length: ${Buffer.byteLength(body)}`,
+    'Content-Length: ' + Buffer.byteLength(body),
   ];
   try {
     socket.end(lines.join('\r\n') + '\r\n\r\n' + body);
@@ -225,11 +255,11 @@ function rejectUpgradeJson(
   if (socket.destroyed) return;
   const body = JSON.stringify(payload);
   const lines = [
-    `HTTP/1.1 ${status} ${reason}`,
-    ...Object.entries(extraHeaders).map(([name, value]) => `${name}: ${value}`),
+    'HTTP/1.1 ' + status + ' ' + reason,
+    ...Object.entries(extraHeaders).map(([name, value]) => name + ': ' + value),
     'Connection: close',
     'Content-Type: application/json; charset=utf-8',
-    `Content-Length: ${Buffer.byteLength(body)}`,
+    'Content-Length: ' + Buffer.byteLength(body),
   ];
   try {
     socket.end(lines.join('\r\n') + '\r\n\r\n' + body);
@@ -249,9 +279,9 @@ function defaultLookup(host: string): Promise<LookupRecord[]> {
 }
 
 /**
- * TunnelHub 只负责原始 WebSocket 升级与隧道状态机，不创建 HTTP server。
- * NestJS 的 RelayService 会把 handleUpgrade 挂到 Nest 的 http.Server 'upgrade' 事件上；
- * /healthz、/tunnel 的普通 HTTP 响应与文档由 Nest controller 负责。
+ * TunnelHub 只负责原始 WebSocket 升级与统一多路复用隧道状态机，不创建 HTTP server。
+ * 一条 WebSocket 可同时承载多条目标 TCP 流：文本控制帧 open/fin/opened/error +
+ * 二进制数据帧 [4 字节大端 streamId][payload]（protocol.json 契约）。
  */
 export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
   const config = options.config;
@@ -268,11 +298,15 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
   });
 
   const tunnels = new Set<WebSocket>();
+  let activeStreams = 0;
+  // 每客户端 IP 的当前活动流数；连接关闭/流结束时同步回收。
+  const streamsByIp = new Map<string, number>();
   const wss = new WebSocketServer({
     noServer: true,
     clientTracking: false,
     perMessageDeflate: false,
-    maxPayload: limits.maxPayloadBytes,
+    // ws 库的 maxPayload 是整条消息字节数：二进制帧 = 4 字节 streamId + payload。
+    maxPayload: limits.maxPayloadBytes + STREAM_HEADER_BYTES,
   });
 
   function handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -290,7 +324,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       return;
     }
 
-    // 与 HTTP 门禁一致：除 /healthz 外，所有 Upgrade 也先要求 X-Relay-Colams。
+    // 与 HTTP 门禁一致：除豁免路径外，所有 Upgrade 也先要求 X-Relay-Colams。
     if (!isColamsExemptPath(pathname) && !colamsMatches(req.headers[COLAMS_HEADER], config.colams)) {
       logger.warn('upgrade_rejected', { reason: 'invalid_colams' });
       metrics.inc('relay_upgrade_rejections_total', { reason: 'invalid_colams' });
@@ -298,7 +332,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       return;
     }
 
-    // 区域网关：与 Workers 版顺序一致，先过 colams，再按 ?<param>=<id> 转发给区域 relay。
+    // 区域网关：先过 colams，再按 ?<param>=<id> 转发给区域 relay。
     const regionDecision = resolveRegion(parsedUrl, config.regionRouting);
     if (regionDecision.kind === 'unknown') {
       logger.warn('upgrade_rejected', { reason: 'unknown_region', region: regionDecision.region });
@@ -341,7 +375,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       return;
     }
 
-    // 只有 active conn 触发上限时拒绝。连接加入 tunnels 发生在 handleUpgrade 的回调里。
+    // 只有 active 连接触发上限时拒绝。连接加入 tunnels 发生在 handleUpgrade 的回调里。
     if (tunnels.size >= config.maxConns) {
       logger.warn('upgrade_rejected', { reason: 'max_connections' });
       metrics.inc('relay_upgrade_rejections_total', { reason: 'max_connections' });
@@ -363,7 +397,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
     try {
       wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
         try {
-          handleConnection(ws, headerSessionId);
+          handleConnection(ws, headerSessionId, clientIp);
         } catch (err) {
           logger.error('connection_handler_error', { code: (err as NodeJS.ErrnoException).code ?? 'UNKNOWN' });
           ws.terminate();
@@ -375,259 +409,274 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
     }
   }
 
-  function handleConnection(ws: WebSocket, headerSessionId: string | null): void {
+  function handleConnection(ws: WebSocket, headerSessionId: string | null, clientIp: string): void {
     const connId = crypto.randomBytes(4).toString('hex');
     const openedAt = Date.now();
-    const awaitingDeadline = openedAt + limits.awaitingMaxLifetimeMs;
     tunnels.add(ws);
     metrics.inc('relay_connections_total');
     metrics.set('relay_connections_active', {}, tunnels.size);
 
-    let phase: 'awaiting_connect' | 'connecting' | 'open' | 'closing' | 'closed' = 'awaiting_connect';
-    let host: string | null = null;
-    let port: number | null = null;
-    let target: net.Socket | null = null;
+    let closed = false;
+    let handshakeDone = false;
     let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
-    let poolPingTimer: ReturnType<typeof setInterval> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let isAlive = true;
     let sessionId = headerSessionId;
-    // client → target 背压：数据入队等 target 'drain'，绝不 ws.pause()，
-    // 否则 ws 会停止读取入站控制帧（pong），导致心跳误杀健康连接（F2）。
-    let clientQueue: Buffer[] = [];
-    let clientQueuedBytes = 0;
-    let targetDrainWaiting = false;
+    // 一条连接内所有流的 client→target 待写字节（队列中 + 已提交等待回调）。
+    let queuedBytes = 0;
+    const streams = new Map<number, StreamState>();
 
-    function log(level: Exclude<LogLevel, 'silent'>, event: string, extra: LogFields = {}): void {
-      logger[level](event, { conn: connId, host, port, ...extra });
+    function connLog(level: Exclude<LogLevel, 'silent'>, event: string, extra: LogFields = {}): void {
+      logger[level](event, { conn: connId, ...extra });
+    }
+
+    function streamLog(stream: StreamState, level: Exclude<LogLevel, 'silent'>, event: string, extra: LogFields = {}): void {
+      logger[level](event, { conn: connId, stream: stream.id, host: stream.host, port: stream.port, ...extra });
+    }
+
+    function clearHandshakeTimer(): void {
+      if (handshakeTimer) {
+        clearTimeout(handshakeTimer);
+        handshakeTimer = null;
+      }
     }
 
     function clearTimers(): void {
-      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
-      if (poolPingTimer) { clearInterval(poolPingTimer); poolPingTimer = null; }
-      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
-    }
-
-    function stopAwaitingTimers(): void {
-      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
-      if (poolPingTimer) { clearInterval(poolPingTimer); poolPingTimer = null; }
-    }
-
-    /** awaiting_connect 的空闲超时：每次收到 pong 后重新开始计时，但不会超过绝对最大存活时长。 */
-    function scheduleHandshakeTimeout(): void {
-      if (phase !== 'awaiting_connect') return;
-      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
-      const remaining = awaitingDeadline - Date.now();
-      if (remaining <= 0) {
-        fail('HANDSHAKE_TIMEOUT', 'Awaiting connect exceeded max lifetime');
-        return;
+      clearHandshakeTimer();
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
       }
-      handshakeTimer = setTimeout(() => {
-        if (phase !== 'awaiting_connect') return;
-        if (Date.now() >= awaitingDeadline) fail('HANDSHAKE_TIMEOUT', 'Awaiting connect exceeded max lifetime');
-        else fail('HANDSHAKE_TIMEOUT', 'No connect message received');
-      }, Math.min(limits.handshakeTimeoutMs, remaining));
-      handshakeTimer.unref?.();
     }
 
-    function clearClientQueue(): void {
-      clientQueue = [];
-      clientQueuedBytes = 0;
-      targetDrainWaiting = false;
-    }
-
-    function sendErrorAndClose(code: string, message: string, closeCode: number): void {
-      if (phase === 'closing' || phase === 'closed') return;
-      phase = 'closing';
-      clearTimers();
-      clearClientQueue();
-      if (target) { target.destroy(); target = null; }
-      log('warn', 'tunnel_error', { code, message });
-      metrics.inc('relay_tunnel_errors_total', { code });
+    function sendJson(payload: unknown): boolean {
+      if (closed || ws.readyState !== WebSocket.OPEN) return false;
       try {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'error', code, message }));
-          ws.close(closeCode, code);
-        } else {
-          ws.terminate();
-        }
+        ws.send(JSON.stringify(payload));
+        return true;
       } catch {
-        ws.terminate();
+        return false;
       }
-      // 客户端不配合 close 握手时，最多等 2 秒强制清理。
-      const force = setTimeout(() => ws.terminate(), CLOSE_HANDSHAKE_FALLBACK_MS);
-      force.unref?.();
     }
 
-    function closeGracefully(code: number, reason: string): void {
-      if (phase === 'closing' || phase === 'closed') return;
-      phase = 'closing';
+    function releaseStream(stream: StreamState): void {
+      if (stream.state === 'closed') return;
+      stream.state = 'closed';
+      if (streams.get(stream.id) === stream) streams.delete(stream.id);
+      const socket = stream.socket;
+      stream.socket = null;
+      // 扣掉尚未提交的待写帧，再释放已提交等待回调的字节，让连接级 queuedBytes 准确回落。
+      queuedBytes -= stream.queuedBytes;
+      stream.queuedBytes = 0;
+      stream.queue = [];
+      for (const release of [...stream.pendingReleases]) release();
+      stream.pendingReleases.clear();
+      stream.drainWaiting = false;
+      if (socket) {
+        try { socket.destroy(); } catch {}
+      }
+      activeStreams = Math.max(0, activeStreams - 1);
+      const ipStreams = streamsByIp.get(clientIp) ?? 0;
+      if (ipStreams <= 1) streamsByIp.delete(clientIp);
+      else streamsByIp.set(clientIp, ipStreams - 1);
+      metrics.set('relay_streams_active', {}, activeStreams);
+    }
+
+    function rejectStreamOpen(id: number, code: StreamErrorCode, message: string, logFields: LogFields = {}): void {
+      connLog('warn', 'stream_open_rejected', { stream: id, code, message, ...logFields });
+      metrics.inc('relay_tunnel_errors_total', { code });
+      sendJson({ type: 'error', id, code, message });
+    }
+
+    function streamError(stream: StreamState, code: StreamErrorCode, message: string): void {
+      if (stream.state === 'closed') return;
+      streamLog(stream, 'warn', 'stream_error', { code, message });
+      metrics.inc('relay_tunnel_errors_total', { code });
+      releaseStream(stream);
+      sendJson({ type: 'error', id: stream.id, code, message });
+    }
+
+    function finishStream(stream: StreamState): void {
+      if (stream.state === 'closed') return;
+      streamLog(stream, 'info', 'stream_finished', { durationMs: Date.now() - stream.startedAt });
+      releaseStream(stream);
+      sendJson({ type: 'fin', id: stream.id });
+    }
+
+    function closeConnection(code: number, reason: string): void {
+      if (closed) return;
+      closed = true;
       clearTimers();
-      clearClientQueue();
-      try { ws.close(code, reason); } catch { ws.terminate(); }
-      // 正常关闭也要兜底：对端迟迟不完成 close 握手时就强制断开。
-      const force = setTimeout(() => ws.terminate(), CLOSE_HANDSHAKE_FALLBACK_MS);
-      force.unref?.();
-    }
-
-    function fail(code: TunnelErrorCode, message: string): void {
-      sendErrorAndClose(code, message, ERROR_CLOSE_CODES[code]);
-    }
-
-    function cleanup(): void {
-      if (phase === 'closed') return;
-      phase = 'closed';
-      clearTimers();
-      clearClientQueue();
-      if (target) { target.destroy(); target = null; }
+      for (const stream of [...streams.values()]) releaseStream(stream);
       tunnels.delete(ws);
       metrics.set('relay_connections_active', {}, tunnels.size);
-      log('info', 'tunnel_closed', { durationMs: Date.now() - openedAt });
-    }
-
-    function flushClientQueue(): void {
-      if (phase !== 'open' || !target || target.destroyed) {
-        clearClientQueue();
-        return;
-      }
-      while (clientQueue.length > 0) {
-        const next = clientQueue.shift() as Buffer;
-        clientQueuedBytes -= next.length;
-        if (!target.write(next)) {
-          if (!targetDrainWaiting) {
-            targetDrainWaiting = true;
-            target.once('drain', () => {
-              targetDrainWaiting = false;
-              flushClientQueue();
-            });
-          }
-          return;
-        }
-      }
-    }
-
-    function writeToTarget(data: Buffer): void {
-      if (!target || target.destroyed || phase !== 'open') return;
-      if (clientQueue.length > 0 || targetDrainWaiting) {
-        clientQueuedBytes += data.length;
-        clientQueue.push(data);
-        if (clientQueuedBytes > limits.clientQueueLimitBytes) {
-          metrics.inc('relay_backpressure_events_total', { kind: 'queue_limit' });
-          fail('BACKPRESSURE', 'Client-to-target write queue exceeded limit');
-        }
-        return;
-      }
-      if (target.write(data)) return;
-      // 目标写缓冲已满：把后续数据留在队列，等待 'drain'，不暂停整个 WebSocket。
-      metrics.inc('relay_backpressure_events_total', { kind: 'target_write_false' });
-      targetDrainWaiting = true;
-      target.once('drain', () => {
-        targetDrainWaiting = false;
-        flushClientQueue();
-      });
-    }
-
-    function handleConnectMessage(data: Buffer, isBinary: boolean): void {
-      if (isBinary) {
-        fail('INVALID_MESSAGE', 'First message must be a JSON text frame');
-        return;
-      }
-      let message: unknown;
       try {
-        message = JSON.parse(data.toString('utf8'));
+        ws.close(code, reason);
       } catch {
-        fail('INVALID_JSON', 'First message must be valid JSON');
-        return;
+        try { ws.terminate(); } catch {}
       }
-      if (!message || typeof message !== 'object' || Array.isArray(message) || (message as { type?: unknown }).type !== 'connect') {
-        fail('INVALID_MESSAGE', 'First message must be {"type":"connect","host":"...","port":443}');
-        return;
-      }
+      connLog('info', 'tunnel_closed', { durationMs: Date.now() - openedAt });
+    }
 
-      const connectMessage = message as { host?: unknown; port?: unknown; sessionId?: unknown };
-      if (connectMessage.sessionId !== undefined) {
-        const candidate = normalizeSessionId(connectMessage.sessionId);
-        if (!candidate) {
-          fail('INVALID_MESSAGE', `sessionId must be 1-${MAX_SESSION_ID_LENGTH} printable non-space characters`);
-          return;
-        }
-        // 升级请求头 X-Relay-Session 优先；没有时才用 connect 帧里的 sessionId。
-        if (sessionId === null) sessionId = candidate;
-      }
-      const normalizedHost = typeof connectMessage.host === 'string' ? canonicalizeHost(connectMessage.host) : null;
-      // 拒绝时也要把合法规范化的域名/端口记进日志，便于按实际流量补白名单。
-      if (normalizedHost) host = normalizedHost;
-      if (Number.isInteger(connectMessage.port)) port = connectMessage.port as number;
-      if (!normalizedHost || !isHostAllowed(normalizedHost, config.allowedHosts)) {
-        fail(
-          'HOST_NOT_ALLOWED',
-          config.allowedHosts === null
-            ? 'Host must be a valid DNS name; IP literals are not allowed'
-            : 'Host is not allowed by RELAY_ALLOWED_HOSTS',
-        );
-        return;
-      }
-      if (!Number.isInteger(connectMessage.port) || !config.allowedPorts.has(connectMessage.port as number)) {
-        fail('PORT_NOT_ALLOWED', 'Port is not allowed by RELAY_ALLOWED_PORTS');
-        return;
-      }
+    function connectionError(code: ConnectionErrorCode, message: string): void {
+      if (closed) return;
+      connLog('warn', 'connection_error', { code, message });
+      metrics.inc('relay_tunnel_errors_total', { code });
+      sendJson({ type: 'error', code, message });
+      closeConnection(CONNECTION_ERROR_CLOSE_CODES[code], code);
+    }
 
-      host = normalizedHost;
-      port = connectMessage.port as number;
-      phase = 'connecting';
-      stopAwaitingTimers();
-      log('info', 'connect_request');
-      openTarget().catch((err: unknown) => {
-        logger.error('connect_internal_error', {
-          conn: connId,
-          host,
-          port,
-          code: (err as NodeJS.ErrnoException).code ?? 'UNKNOWN',
+    /** ws 自身 close/error 后的清理（幂等，不再次 close ws）。 */
+    function cleanup(): void {
+      if (closed) return;
+      closed = true;
+      clearTimers();
+      for (const stream of [...streams.values()]) releaseStream(stream);
+      tunnels.delete(ws);
+      metrics.set('relay_connections_active', {}, tunnels.size);
+      connLog('info', 'tunnel_closed', { durationMs: Date.now() - openedAt });
+    }
+
+    function submitWrite(stream: StreamState, bytes: Buffer): void {
+      const socket = stream.socket;
+      if (!socket || socket.destroyed || stream.state !== 'open') return;
+      let released = false;
+      const release = (): void => {
+        if (released) return;
+        released = true;
+        stream.pendingReleases.delete(release);
+        queuedBytes -= bytes.length;
+      };
+      stream.pendingReleases.add(release);
+      let ok: boolean;
+      try {
+        ok = socket.write(bytes, () => { release(); });
+      } catch {
+        release();
+        streamError(stream, 'TARGET_ERROR', 'Target connection error');
+        return;
+      }
+      if (!ok && stream.state === 'open' && stream.socket === socket) {
+        metrics.inc('relay_backpressure_events_total', { kind: 'target_write_false' });
+        stream.drainWaiting = true;
+        socket.once('drain', () => {
+          stream.drainWaiting = false;
+          flushStreamQueue(stream);
         });
-        fail('INTERNAL_ERROR', 'Internal relay error');
+      }
+    }
+
+    function flushStreamQueue(stream: StreamState): void {
+      if (stream.state !== 'open' || !stream.socket || stream.socket.destroyed) return;
+      while (!stream.drainWaiting && stream.queue.length > 0 && stream.state === 'open') {
+        const next = stream.queue.shift() as Buffer;
+        stream.queuedBytes -= next.length;
+        submitWrite(stream, next);
+      }
+    }
+
+    function writeToTarget(stream: StreamState, bytes: Buffer): void {
+      if (stream.state !== 'open' || !stream.socket || stream.socket.destroyed) return;
+      if (bytes.length === 0) return;
+      if (queuedBytes + bytes.length > limits.wsHighWaterBytes) {
+        metrics.inc('relay_backpressure_events_total', { kind: 'queue_limit' });
+        // 只终止这一条流，同一 WS 上的其他流继续可用。
+        streamError(stream, 'BACKPRESSURE', 'Too much client data queued for target');
+        return;
+      }
+      queuedBytes += bytes.length;
+      if (stream.queue.length > 0 || stream.drainWaiting) {
+        stream.queue.push(bytes);
+        stream.queuedBytes += bytes.length;
+        return;
+      }
+      submitWrite(stream, bytes);
+    }
+
+    function attachTarget(stream: StreamState, socket: net.Socket): void {
+      socket.setNoDelay(true);
+      socket.on('data', (chunk: Buffer) => {
+        if (stream.state !== 'open' || stream.socket !== socket) return;
+        if (ws.readyState !== WebSocket.OPEN) return;
+        metrics.inc('relay_bytes_total', { direction: 'target_to_client' }, chunk.length);
+        for (let offset = 0; offset < chunk.length; offset += limits.maxPayloadBytes) {
+          if (stream.state !== 'open' || ws.readyState !== WebSocket.OPEN) return;
+          const slice = chunk.subarray(offset, Math.min(chunk.length, offset + limits.maxPayloadBytes));
+          let frame: Buffer;
+          try {
+            frame = encodeDataFrame(stream.id, slice);
+          } catch {
+            streamError(stream, 'INTERNAL_ERROR', 'Internal relay error');
+            return;
+          }
+          try {
+            ws.send(frame, { binary: true }, (err?: Error) => {
+              if (err) return;
+              if (socket.isPaused() && ws.bufferedAmount <= limits.wsSendLowWaterBytes) socket.resume();
+            });
+          } catch {
+            connectionError('INTERNAL_ERROR', 'Internal relay error');
+            return;
+          }
+          if (ws.bufferedAmount >= limits.wsSendHighWaterBytes && !socket.isPaused()) {
+            metrics.inc('relay_backpressure_events_total', { kind: 'ws_high_water' });
+            socket.pause();
+          }
+        }
+      });
+      socket.on('end', () => {
+        if (stream.state === 'open') finishStream(stream);
+      });
+      socket.on('close', () => {
+        if (stream.state === 'open') finishStream(stream);
+      });
+      socket.on('error', () => {
+        if (stream.state === 'open') streamError(stream, 'TARGET_ERROR', 'Target connection error');
       });
     }
 
-    async function openTarget(): Promise<void> {
-      const deadline = Date.now() + limits.connectTimeoutMs;
+    async function openStream(stream: StreamState): Promise<void> {
+      const deadline = stream.startedAt + limits.connectTimeoutMs;
       const dnsStartedAt = Date.now();
       let records: LookupRecord[];
       try {
-        records = await withTimeout(lookup(host ?? '', { all: true, verbatim: true }), deadline - Date.now());
+        records = await withTimeout(
+          lookup(stream.host, { all: true, verbatim: true }),
+          Math.max(1, deadline - Date.now()),
+        );
       } catch (err) {
         const error = err as NodeJS.ErrnoException;
         metrics.inc('relay_dns_lookups_total', { result: 'failed' });
-        log('warn', 'dns_lookup_failed', {
+        streamLog(stream, 'warn', 'dns_lookup_failed', {
           durationMs: Date.now() - dnsStartedAt,
           code: error?.code ?? 'UNKNOWN',
           message: error?.message ?? '',
         });
-        if (phase === 'connecting') fail('DNS_FAILED', 'Failed to resolve target host');
+        if (stream.state === 'opening') streamError(stream, 'DNS_FAILED', 'Failed to resolve target host');
         return;
       }
       const dnsMs = Date.now() - dnsStartedAt;
-      if (phase !== 'connecting') return;
+      if (stream.state !== 'opening') return;
       if (!Array.isArray(records) || records.length === 0) {
         metrics.inc('relay_dns_lookups_total', { result: 'failed' });
-        log('warn', 'dns_lookup_empty', { durationMs: dnsMs });
-        fail('DNS_FAILED', 'Failed to resolve target host');
+        streamLog(stream, 'warn', 'dns_lookup_empty', { durationMs: dnsMs });
+        streamError(stream, 'DNS_FAILED', 'Failed to resolve target host');
         return;
       }
-      // DNS 解析结果是 PRIVATE_ADDRESS / DNS_FAILED 排查时最关键的信息，直接带 address+family 落日志。
       const resolved = records.map((record) => ({
         address: typeof record?.address === 'string' ? record.address : null,
         family: record?.family ?? null,
       }));
-      log('debug', 'dns_lookup_ok', { durationMs: dnsMs, addressCount: records.length, addresses: resolved });
+      streamLog(stream, 'debug', 'dns_lookup_ok', { durationMs: dnsMs, addressCount: records.length, addresses: resolved });
       if (records.length > limits.maxAddressesPerHost) {
         metrics.inc('relay_dns_lookups_total', { result: 'failed' });
-        log('warn', 'dns_too_many_addresses', {
+        streamLog(stream, 'warn', 'dns_too_many_addresses', {
           durationMs: dnsMs,
           addressCount: records.length,
           maxAddressesPerHost: limits.maxAddressesPerHost,
           addresses: resolved,
         });
-        fail('DNS_FAILED', 'Too many DNS results for target host');
+        streamError(stream, 'DNS_FAILED', 'Too many DNS results for target host');
         return;
       }
       metrics.inc('relay_dns_lookups_total', { result: 'ok' });
@@ -636,43 +685,45 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       for (const record of records) {
         const address = record && record.address;
         if (typeof address !== 'string' || !isPublicAddress(address)) {
-          // 解析结果中只要有一个私网/保留地址就整单拒绝，避免只检查第一个的绕过。
-          log('warn', 'private_address_rejected', {
+          // 解析结果中只要有一个私网/保留地址就整条流拒绝，避免只检查第一个的绕过。
+          streamLog(stream, 'warn', 'private_address_rejected', {
             durationMs: dnsMs,
             addressCount: records.length,
             addresses: resolved,
             blocked: resolved.filter((r) => r.address === null || !isPublicAddress(r.address)),
           });
-          fail('PRIVATE_ADDRESS', 'Target resolves to a non-public address');
+          streamError(stream, 'PRIVATE_ADDRESS', 'Target resolves to a non-public address');
           return;
         }
         if (!addresses.includes(address)) addresses.push(address);
       }
-      if (addresses.length === 0) { fail('DNS_FAILED', 'Failed to resolve target host'); return; }
+      if (addresses.length === 0) {
+        streamError(stream, 'DNS_FAILED', 'Failed to resolve target host');
+        return;
+      }
       // 优先 IPv4，IPv6 作为后备；每个地址平分剩余连接超时预算。
       addresses.sort((a, b) => (net.isIP(a) === 4 ? 0 : 1) - (net.isIP(b) === 4 ? 0 : 1));
 
       let lastError: (Error & { code?: string }) | null = null;
       let attemptCount = 0;
-      const useProxy = shouldUseEgressProxy(host ?? '', config.egressProxies, config.egressProxyHosts);
+      const useProxy = shouldUseEgressProxy(stream.host, config.egressProxies, config.egressProxyHosts);
       const egressProxy = useProxy ? selectEgressProxy(config.egressProxies, sessionId) : null;
       // 第一个地址给足时间（总预算的 60%），后续地址平分剩余。
-      // 避免多 IP 场景每个都分到很少时间、全部擦边超时。
       const firstAttemptBudget = Math.max(1, Math.floor(limits.connectTimeoutMs * FIRST_ADDRESS_BUDGET_RATIO));
       for (let i = 0; i < addresses.length; i += 1) {
-        if (phase !== 'connecting') return;
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) break;
+        if (stream.state !== 'opening') return;
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
         const attemptTimeout = i === 0
-          ? Math.min(firstAttemptBudget, remaining)
-          : Math.max(1, Math.floor(remaining / (addresses.length - i)));
+          ? Math.min(firstAttemptBudget, remainingMs)
+          : Math.max(1, Math.floor(remainingMs / (addresses.length - i)));
         attemptCount += 1;
         const attemptStartedAt = Date.now();
         let socket: net.Socket;
         try {
           const dial = egressProxy !== null
-            ? connectViaHttpProxy(egressProxy, addresses[i], port as number, attemptTimeout)
-            : connectImpl(addresses[i], port as number, attemptTimeout);
+            ? connectViaHttpProxy(egressProxy, addresses[i], stream.port, attemptTimeout)
+            : connectImpl(addresses[i], stream.port, attemptTimeout);
           socket = await withConnectTimeout(dial, attemptTimeout);
           if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'ok' });
           metrics.inc('relay_connect_attempts_total', { result: 'ok' });
@@ -680,7 +731,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
           if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'failed' });
           metrics.inc('relay_connect_attempts_total', { result: 'failed' });
           lastError = err as Error & { code?: string };
-          log('debug', 'connect_attempt_failed', {
+          streamLog(stream, 'debug', 'connect_attempt_failed', {
             address: addresses[i],
             attempt: attemptCount,
             attemptCount: addresses.length,
@@ -691,130 +742,249 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
           });
           continue;
         }
-        if (phase !== 'connecting') { socket.destroy(); return; }
-
-        target = socket;
-        phase = 'open';
-        attachTarget(socket);
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'connected' }));
-          log('info', 'connect_ok', {
-            durationMs: Date.now() - openedAt,
-            address: addresses[i],
-            attempt: attemptCount,
-            attemptCount: addresses.length,
-          });
-        } else {
-          socket.destroy();
+        if (stream.state !== 'opening' || ws.readyState !== WebSocket.OPEN) {
+          try { socket.destroy(); } catch {}
+          return;
         }
+
+        stream.socket = socket;
+        stream.state = 'open';
+        attachTarget(stream, socket);
+        if (!sendJson({ type: 'opened', id: stream.id })) {
+          releaseStream(stream);
+          return;
+        }
+        streamLog(stream, 'info', 'connect_ok', {
+          durationMs: Date.now() - stream.startedAt,
+          address: addresses[i],
+          attempt: attemptCount,
+          attemptCount: addresses.length,
+        });
         return;
       }
 
-      if (phase !== 'connecting') return;
-      log('warn', 'connect_attempts_exhausted', {
+      if (stream.state !== 'opening') return;
+      streamLog(stream, 'warn', 'connect_attempts_exhausted', {
         attemptCount,
         addressCount: addresses.length,
         lastCode: lastError?.code ?? null,
         lastMessage: lastError?.message ?? null,
-        durationMs: Date.now() - openedAt,
+        durationMs: Date.now() - stream.startedAt,
       });
       if ((lastError && lastError.code === 'ETIMEDOUT') || Date.now() >= deadline) {
-        fail('CONNECT_TIMEOUT', 'Timed out connecting to target');
+        streamError(stream, 'CONNECT_TIMEOUT', 'Timed out connecting to target');
       } else {
-        fail('CONNECT_FAILED', 'Could not connect to target');
+        streamError(stream, 'CONNECT_FAILED', 'Could not connect to target');
       }
     }
 
-    function attachTarget(socket: net.Socket): void {
-      socket.setNoDelay(true);
-      socket.on('data', (chunk: Buffer) => {
-        if (phase !== 'open' || ws.readyState !== WebSocket.OPEN) return;
-        metrics.inc('relay_bytes_total', { direction: 'target_to_client' }, chunk.length);
-        // 按 32 KiB 切片，保证单条 WebSocket 消息不超过 maxPayload。
-        for (let offset = 0; offset < chunk.length; offset += limits.maxPayloadBytes) {
-          const frame = chunk.subarray(offset, offset + limits.maxPayloadBytes);
-          ws.send(frame, { binary: true }, (err?: Error) => {
-            if (err) return;
-            if (socket.isPaused() && ws.bufferedAmount <= limits.wsLowWaterBytes) socket.resume();
-          });
-          // 每切片都检查高水线：大 chunk 不必整块排入 ws 缓冲后才暂停目标读取。
-          if (ws.bufferedAmount >= limits.wsHighWaterBytes && !socket.isPaused()) {
-            metrics.inc('relay_backpressure_events_total', { kind: 'ws_high_water' });
-            socket.pause();
-          }
+    function handleOpen(message: Record<string, unknown>): void {
+      const id = message.id;
+      if (!isValidStreamId(id)) {
+        connectionError('INVALID_MESSAGE', 'open.id must be an integer from 1 to ' + MAX_STREAM_ID);
+        return;
+      }
+      // Koyeb 扩展：允许在 open 帧带可选 sessionId（旧 connect 帧语义）；升级头 X-Relay-Session 优先。
+      if (message.sessionId !== undefined) {
+        const candidate = normalizeSessionId(message.sessionId);
+        if (!candidate) {
+          connectionError('INVALID_MESSAGE', 'sessionId must be 1-' + MAX_SESSION_ID_LENGTH + ' printable non-space characters');
+          return;
         }
+        if (sessionId === null) sessionId = candidate;
+      }
+      if (streams.has(id)) {
+        rejectStreamOpen(id, 'STREAM_EXISTS', 'Stream id is already in use');
+        return;
+      }
+      if (streams.size >= limits.maxStreamsPerConnection) {
+        rejectStreamOpen(id, 'STREAM_LIMIT', 'Too many active streams on this connection');
+        return;
+      }
+      // 多路复用下连接限流不再等价于目标连接限流：另加全局 / 每 IP 的活动流配额（0 关闭）。
+      if (config.maxStreams > 0 && activeStreams >= config.maxStreams) {
+        rejectStreamOpen(id, 'STREAM_LIMIT', 'Server-wide active stream limit reached');
+        return;
+      }
+      if (config.maxStreamsPerIp > 0 && (streamsByIp.get(clientIp) ?? 0) >= config.maxStreamsPerIp) {
+        rejectStreamOpen(id, 'STREAM_LIMIT', 'Per-IP active stream limit reached');
+        return;
+      }
+
+      const normalizedHost = typeof message.host === 'string' ? canonicalizeHost(message.host) : null;
+      if (!normalizedHost || !isHostAllowed(normalizedHost, config.allowedHosts)) {
+        const msg = config.allowedHosts === null
+          ? 'Host must be a valid DNS name; IP literals are not allowed'
+          : 'Host is not allowed by RELAY_ALLOWED_HOSTS';
+        rejectStreamOpen(id, 'HOST_NOT_ALLOWED', msg, { host: normalizedHost, port: message.port });
+        return;
+      }
+      const portValue = message.port;
+      if (typeof portValue !== 'number' || !Number.isInteger(portValue) || !config.allowedPorts.has(portValue)) {
+        rejectStreamOpen(id, 'PORT_NOT_ALLOWED', 'Port is not allowed by RELAY_ALLOWED_PORTS', {
+          host: normalizedHost,
+          port: portValue,
+        });
+        return;
+      }
+
+      // 第一条通过校验并真正开始建连的 open：停止握手超时；之后连接可空闲等待新的 open。
+      handshakeDone = true;
+      clearHandshakeTimer();
+      const stream: StreamState = {
+        id,
+        host: normalizedHost,
+        port: portValue,
+        state: 'opening',
+        socket: null,
+        queue: [],
+        queuedBytes: 0,
+        drainWaiting: false,
+        pendingReleases: new Set(),
+        startedAt: Date.now(),
+      };
+      streams.set(id, stream);
+      activeStreams += 1;
+      streamsByIp.set(clientIp, (streamsByIp.get(clientIp) ?? 0) + 1);
+      metrics.inc('relay_streams_total');
+      metrics.set('relay_streams_active', {}, activeStreams);
+      streamLog(stream, 'info', 'connect_request');
+      void openStream(stream).catch((err: unknown) => {
+        logger.error('connect_internal_error', {
+          conn: connId,
+          stream: id,
+          host: normalizedHost,
+          port: portValue,
+          code: (err as NodeJS.ErrnoException).code ?? 'UNKNOWN',
+        });
+        streamError(stream, 'INTERNAL_ERROR', 'Internal relay error');
       });
-      socket.on('end', () => closeGracefully(1000, 'target ended'));
-      socket.on('close', () => {
-        if (phase === 'open' || phase === 'connecting') closeGracefully(1000, 'target closed');
-      });
-      socket.on('error', () => {
-        if (phase === 'open' || phase === 'connecting') fail('TARGET_ERROR', 'Target connection error');
-      });
+    }
+
+    function handleFin(message: Record<string, unknown>): void {
+      const id = message.id;
+      if (!isValidStreamId(id)) {
+        connectionError('INVALID_MESSAGE', 'fin.id must be an integer from 1 to ' + MAX_STREAM_ID);
+        return;
+      }
+      const stream = streams.get(id);
+      if (!stream) return;
+      streamLog(stream, 'info', 'stream_closed_by_client', { durationMs: Date.now() - stream.startedAt });
+      releaseStream(stream);
+    }
+
+    function handleText(text: string): void {
+      let message: unknown;
+      try {
+        message = JSON.parse(text);
+      } catch {
+        connectionError('INVALID_JSON', 'Control message must be valid JSON');
+        return;
+      }
+      if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        connectionError('INVALID_MESSAGE', 'Control message must be a JSON object');
+        return;
+      }
+      const record = message as Record<string, unknown>;
+      if (record.type === 'open') {
+        handleOpen(record);
+        return;
+      }
+      if (record.type === 'fin') {
+        handleFin(record);
+        return;
+      }
+      connectionError('INVALID_MESSAGE', 'Unknown control message type');
+    }
+
+    function handleBinary(frame: Buffer): void {
+      let decoded;
+      try {
+        decoded = decodeDataFrame(frame);
+      } catch {
+        connectionError('INVALID_MESSAGE', 'Binary data frame has an invalid stream id');
+        return;
+      }
+      if (!decoded) {
+        connectionError('INVALID_MESSAGE', 'Binary data frame must start with a 4-byte stream id');
+        return;
+      }
+      const stream = streams.get(decoded.streamId);
+      // 已结束 / 未知的 streamId：忽略在途的迟到帧，不升级为连接级错误。
+      if (!stream) return;
+      if (stream.state === 'opening') {
+        streamError(stream, 'NOT_CONNECTED', 'No data is allowed before opened');
+        return;
+      }
+      if (stream.state !== 'open') return;
+      writeToTarget(stream, decoded.payload);
+      metrics.inc('relay_bytes_total', { direction: 'client_to_target' }, decoded.payload.length);
+    }
+
+    function handleMessage(raw: Buffer, isBinary: boolean): void {
+      if (closed) return;
+      if (isBinary) {
+        if (raw.byteLength > limits.maxPayloadBytes + STREAM_HEADER_BYTES) {
+          connLog('warn', 'message_too_large', { bytes: raw.byteLength, isBinary: true });
+          closeConnection(MESSAGE_TOO_BIG_CLOSE_CODE, 'Message too big');
+          return;
+        }
+        handleBinary(raw);
+        return;
+      }
+      if (raw.byteLength > limits.maxPayloadBytes) {
+        connLog('warn', 'message_too_large', { bytes: raw.byteLength, isBinary: false });
+        closeConnection(MESSAGE_TOO_BIG_CLOSE_CODE, 'Message too big');
+        return;
+      }
+      handleText(raw.toString('utf8'));
     }
 
     ws.on('pong', () => {
       isAlive = true;
-      if (phase === 'awaiting_connect') scheduleHandshakeTimeout();
     });
-    ws.on('error', (err: Error) => log('warn', 'ws_error', { code: (err as NodeJS.ErrnoException).code ?? 'ERROR' }));
+    ws.on('error', (err: Error) => connLog('warn', 'ws_error', { code: (err as NodeJS.ErrnoException).code ?? 'ERROR' }));
     ws.on('close', cleanup);
     ws.on('message', (data: RawData, isBinary: boolean) => {
-      const buffer = rawDataToBuffer(data);
-      if (phase === 'awaiting_connect') {
-        handleConnectMessage(buffer, isBinary);
-        return;
-      }
-      if (phase === 'connecting') {
-        fail('NOT_CONNECTED', 'No messages are allowed before connected');
-        return;
-      }
-      if (phase === 'open') {
-        if (!isBinary) {
-          fail('UNEXPECTED_TEXT', 'Only binary frames are allowed after connected');
-          return;
-        }
-        writeToTarget(buffer);
-        metrics.inc('relay_bytes_total', { direction: 'client_to_target' }, buffer.length);
-      }
+      handleMessage(rawDataToBuffer(data), isBinary);
     });
 
-    scheduleHandshakeTimeout();
+    connLog('info', 'tunnel_opened');
 
-    // 握手阶段池保活：按 poolPingIntervalMs 发 ping，客户端的 pong 会重置空闲计时器；
-    // 绝对最长等待时间由 awaitingDeadline 限制，避免连接无限占用。
-    if (limits.poolPingIntervalMs > 0) {
-      poolPingTimer = setInterval(() => {
-        if (phase !== 'awaiting_connect' || ws.readyState !== WebSocket.OPEN) return;
-        if (Date.now() >= awaitingDeadline) {
-          fail('HANDSHAKE_TIMEOUT', 'Awaiting connect exceeded max lifetime');
-          return;
-        }
-        try { ws.ping(); } catch { ws.terminate(); }
-      }, limits.poolPingIntervalMs);
-      poolPingTimer.unref?.();
-    }
+    // 10s 内必须收到第一条通过校验的 open，否则连接级 HANDSHAKE_TIMEOUT / 1008。
+    handshakeTimer = setTimeout(() => {
+      handshakeTimer = null;
+      if (!closed && !handshakeDone) connectionError('HANDSHAKE_TIMEOUT', 'No open message received');
+    }, Math.max(1, limits.handshakeTimeoutMs));
+    handshakeTimer.unref?.();
 
+    // Node/ws 特有的传输层心跳（WS ping/pong 控制帧，不是应用层协议帧）：识别半开连接。
     heartbeatTimer = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
       if (!isAlive) {
-        log('warn', 'heartbeat_timeout');
+        connLog('warn', 'heartbeat_timeout');
         metrics.inc('relay_heartbeat_timeouts_total');
         ws.terminate();
         return;
       }
       isAlive = false;
-      try { ws.ping(); } catch { ws.terminate(); }
+      try {
+        ws.ping();
+      } catch {
+        ws.terminate();
+      }
     }, limits.pingIntervalMs);
     heartbeatTimer.unref?.();
-
-    log('info', 'tunnel_opened');
   }
 
   /** 正常关停时给现有隧道发 1001（Going Away）；HTTP server 的 close 由 Nest 负责。 */
   function closeConnections(): void {
     for (const ws of tunnels) {
-      try { ws.close(SHUTDOWN_CLOSE_CODE, 'server shutting down'); } catch { ws.terminate(); }
+      try {
+        ws.close(SHUTDOWN_CLOSE_CODE, 'server shutting down');
+      } catch {
+        ws.terminate();
+      }
       // 对端不配合 close 握手时最多等 2 秒，避免 server.close() 无限挂起。
       const force = setTimeout(() => {
         if (ws.readyState !== WebSocket.CLOSED) ws.terminate();

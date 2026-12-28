@@ -1,0 +1,239 @@
+{
+  "canonicalizeHost": [
+    {
+      "input": "WWW.QQ.COM.",
+      "expected": "www.qq.com"
+    },
+    {
+      "input": "例子.测试",
+      "expected": "xn--fsqu00a.xn--0zwm56d"
+    },
+    {
+      "input": "example.com",
+      "expected": "example.com"
+    },
+    {
+      "input": "93.184.216.34",
+      "expected": null
+    },
+    {
+      "input": "::1",
+      "expected": null
+    },
+    {
+      "input": "example.com/path",
+      "expected": null
+    },
+    {
+      "input": "bad host",
+      "expected": null
+    },
+    {
+      "input": "a..b",
+      "expected": null
+    },
+    {
+      "input": "",
+      "expected": null
+    },
+    {
+      "input": "-bad.example.com",
+      "expected": null
+    }
+  ],
+  "isHostAllowed": [
+    {
+      "host": "qq.com",
+      "suffixes": [
+        "qq.com"
+      ],
+      "expected": true
+    },
+    {
+      "host": "www.qq.com",
+      "suffixes": [
+        "qq.com"
+      ],
+      "expected": true
+    },
+    {
+      "host": "evilqq.com",
+      "suffixes": [
+        "qq.com"
+      ],
+      "expected": false
+    },
+    {
+      "host": "qq.com.evil.com",
+      "suffixes": [
+        "qq.com"
+      ],
+      "expected": false
+    },
+    {
+      "host": "anything.example",
+      "suffixes": null,
+      "expected": true
+    }
+  ],
+  "isPublicAddress": [
+    {
+      "address": "93.184.216.34",
+      "expected": true
+    },
+    {
+      "address": "8.8.8.8",
+      "expected": true
+    },
+    {
+      "address": "2606:4700:4700::1111",
+      "expected": true
+    },
+    {
+      "address": "10.0.0.1",
+      "expected": false
+    },
+    {
+      "address": "172.16.0.1",
+      "expected": false
+    },
+    {
+      "address": "172.31.255.254",
+      "expected": false
+    },
+    {
+      "address": "192.168.1.1",
+      "expected": false
+    },
+    {
+      "address": "127.0.0.1",
+      "expected": false
+    },
+    {
+      "address": "169.254.169.254",
+      "expected": false
+    },
+    {
+      "address": "100.64.0.1",
+      "expected": false
+    },
+    {
+      "address": "0.0.0.0",
+      "expected": false
+    },
+    {
+      "address": "224.0.0.1",
+      "expected": false
+    },
+    {
+      "address": "::1",
+      "expected": false
+    },
+    {
+      "address": "fc00::1",
+      "expected": false
+    },
+    {
+      "address": "fe80::1",
+      "expected": false
+    },
+    {
+      "address": "::ffff:192.168.1.1",
+      "expected": false
+    },
+    {
+      "address": "::ffff:8.8.8.8",
+      "expected": true
+    },
+    {
+      "address": "2001:db8::1",
+      "expected": false
+    },
+    {
+      "address": "not-an-ip",
+      "expected": false
+    }
+  ],
+  "directHost": [
+    {
+      "host": "localhost",
+      "expected": true
+    },
+    {
+      "host": "foo.local",
+      "expected": true
+    },
+    {
+      "host": "10.0.0.1",
+      "expected": true
+    },
+    {
+      "host": "172.16.0.1",
+      "expected": true
+    },
+    {
+      "host": "172.31.255.254",
+      "expected": true
+    },
+    {
+      "host": "192.168.1.1",
+      "expected": true
+    },
+    {
+      "host": "169.254.169.254",
+      "expected": true
+    },
+    {
+      "host": "100.64.0.1",
+      "expected": true
+    },
+    {
+      "host": "127.12.0.1",
+      "expected": true
+    },
+    {
+      "host": "::1",
+      "expected": true
+    },
+    {
+      "host": "0:0:0:0:0:0:0:1",
+      "expected": true
+    },
+    {
+      "host": "fc00::1",
+      "expected": true
+    },
+    {
+      "host": "fd12:3456:789a::1",
+      "expected": true
+    },
+    {
+      "host": "fe80::1",
+      "expected": true
+    },
+    {
+      "host": "::ffff:192.168.1.1",
+      "expected": true
+    },
+    {
+      "host": "8.8.8.8",
+      "expected": false
+    },
+    {
+      "host": "172.32.0.1",
+      "expected": false
+    },
+    {
+      "host": "192.169.0.1",
+      "expected": false
+    },
+    {
+      "host": "2001:4860:4860::8888",
+      "expected": false
+    },
+    {
+      "host": "example.com",
+      "expected": false
+    }
+  ]
+}
