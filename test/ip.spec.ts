@@ -1,7 +1,7 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
-import { isPublicAddress } from '../src/ip.js';
+import { isPublicAddress } from '../src/security/ip.js';
 
 test('公网 IPv4 地址可以通过', () => {
   for (const ip of ['8.8.8.8', '1.1.1.1', '93.184.216.34', '172.15.0.1', '172.32.0.1', '192.169.0.1']) {

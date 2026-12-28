@@ -2,11 +2,13 @@ import 'reflect-metadata';
 import { NestFactory } from '@nestjs/core';
 
 import { AppModule } from './app.module.js';
-import { installColamsGate } from './colams-gate.js';
+import { installColamsGate } from './security/colams-gate.js';
 import { loadConfig } from './config.js';
+import { DEFAULT_COLAMS } from './config.js';
 import type { RelayConfig } from './config.js';
-import { setupDocumentation } from './docs.js';
-import { createLogger } from './logger.js';
+import { setupDocumentation } from './controllers/docs.js';
+import { createLogger } from './infra/logger.js';
+import { installRegionRouting } from './gateway/region-router.js';
 
 let config: RelayConfig;
 try {
@@ -22,6 +24,19 @@ const logger = createLogger(config.logLevel);
 if (config.token === '') {
   logger.warn('auth_disabled', { reason: 'RELAY_TOKEN_not_set', gate: 'X-Relay-Colams' });
 }
+if (config.colams === DEFAULT_COLAMS) {
+  // 只记录事件，不记录门禁值本身。
+  logger.warn('weak_colams', { reason: 'RELAY_COLAMS_default' });
+}
+if (config.debugEnabled && config.egressCheckUrl === '') {
+  logger.warn('debug_egress_unconfigured', { reason: 'RELAY_EGRESS_CHECK_URL_not_set' });
+}
+if (config.allowedHosts === null) {
+  logger.warn('hosts_unrestricted', { reason: 'RELAY_ALLOWED_HOSTS_not_set' });
+}
+if (String(process.env.NODE_ENV ?? '').trim().toLowerCase() === 'production' && config.docsEnabled) {
+  logger.warn('docs_enabled_in_production');
+}
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create(AppModule.forRoot(config), { logger: false });
@@ -31,6 +46,8 @@ async function bootstrap(): Promise<void> {
 
   // 必须挂在 setupDocumentation 之前；否则 Swagger/Knife4j 路由会绕过全局门禁。
   installColamsGate(app, config.colams);
+  // 区域路由同样必须在 colams 门禁之后、Swagger/Nest 路由之前安装。
+  installRegionRouting(app, config.regionRouting, logger);
 
   if (config.docsEnabled) {
     await setupDocumentation(app);

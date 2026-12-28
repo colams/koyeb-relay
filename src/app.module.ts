@@ -2,9 +2,11 @@ import { DynamicModule, Module } from '@nestjs/common';
 
 import { RELAY_CONFIG } from './config.js';
 import type { RelayConfig } from './config.js';
-import { HealthController } from './health.controller.js';
-import { RelayService } from './relay.service.js';
-import { TunnelController } from './tunnel.controller.js';
+import { DebugController } from './controllers/debug.controller.js';
+import { HealthController } from './controllers/health.controller.js';
+import { MetricsController } from './controllers/metrics.controller.js';
+import { RelayService } from './tunnel/relay.service.js';
+import { TunnelController } from './controllers/tunnel.controller.js';
 
 @Module({})
 export class AppModule {
@@ -12,7 +14,12 @@ export class AppModule {
   static forRoot(config: RelayConfig): DynamicModule {
     return {
       module: AppModule,
-      controllers: [HealthController, TunnelController],
+      controllers: [
+        HealthController,
+        TunnelController,
+        MetricsController,
+        ...(config.debugEnabled && config.egressCheckUrl !== '' ? [DebugController] : []),
+      ],
       providers: [{ provide: RELAY_CONFIG, useValue: config }, RelayService],
       exports: [RelayService],
     };

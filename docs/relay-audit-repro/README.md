@@ -1,15 +1,18 @@
 # relay 缺陷复现脚本
 
-以下是最小复现/回归脚本（不是自动化测试套件，不修改产品代码）。2026-12-26 已补齐 `X-Relay-Colams` 请求头以匹配当前门禁契约，并适配 F1/F2 修复后的预期行为。脚本里的仓库路径按当前机器调整：
+以下是最小复现/回归脚本（不是自动化测试套件，不修改产品代码）。2026-12-26 已补齐 `X-Relay-Colams` 请求头并适配 F1/F2 修复后的预期行为；2026-12-28 改为按脚本自身位置定位仓库根、修复构建命令，可直接运行。
+
+在仓库根执行：
 
 ~~~bash
-cd relay && npm run build
-cd ..
+npm run build
 node docs/relay-audit-repro/f2-backpressure-heartbeat.mjs
 node docs/relay-audit-repro/f1-sigterm-active-ws.mjs
 node docs/relay-audit-repro/f1-shutdown-deadlock.mjs
 node docs/relay-audit-repro/maxpayload.mjs
 ~~~
+
+脚本只依赖仓库内 `dist/` 与本地 `node_modules`，不访问外网。
 
 | 脚本 | 观测 |
 | --- | --- |

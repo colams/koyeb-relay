@@ -3,12 +3,16 @@ import * as net from 'node:net';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Writable } from 'node:stream';
-const require = createRequire('/Users/user/wsp/koyeb-proxy/relay/package.json');
+const RELAY = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+const require = createRequire(join(RELAY, 'package.json'));
+const distImport = (name) => import(pathToFileURL(join(RELAY, 'dist', name)).href);
 const { WebSocket } = require('ws');
-const { createTunnelHub } = await import('file:///Users/user/wsp/koyeb-proxy/relay/dist/tunnel-hub.js');
-const { LIMITS } = await import('file:///Users/user/wsp/koyeb-proxy/relay/dist/config.js');
-const { createLogger } = await import('file:///Users/user/wsp/koyeb-proxy/relay/dist/logger.js');
+const { createTunnelHub } = await distImport('tunnel/tunnel-hub.js');
+const { LIMITS } = await distImport('config.js');
+const { createLogger } = await distImport('infra/logger.js');
 
 const TOKEN = 'bp-token-0123456789abcdef0123456789ab';
 let logs = '';
@@ -20,7 +24,7 @@ const clientSockets = [];
 const targetServer = net.createServer({ pauseOnConnect: true }, (s) => { serverSockets.push(s); s.on('error', () => {}); });
 await new Promise((res) => targetServer.listen(0, '127.0.0.1', res));
 const targetPort = targetServer.address().port;
-const config = { port: 0, token: TOKEN, colams: 'colams', allowedHosts: ['qq.com'], allowedPorts: new Set([443]), maxConns: 20, logLevel: 'debug', docsEnabled: false };
+const config = { port: 0, token: TOKEN, colams: 'colams', allowedHosts: ['qq.com'], allowedPorts: new Set([443]), maxConns: 20, logLevel: 'debug', docsEnabled: false, debugEnabled: false, egressCheckUrl: '', egressCheckMethod: 'GET', maxConnsPerIp: 0, connectRatePerMinute: 0, trustProxyHops: 0, egressProxies: [], egressProxyHosts: null, regionRouting: { param: 'region', routes: {} } };
 const hub = createTunnelHub({
   config, logger,
   lookup: async () => [{ address: '93.184.216.34', family: 4 }],

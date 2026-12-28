@@ -9,12 +9,12 @@ import type { AddressInfo } from 'node:net';
 import { WebSocket } from 'ws';
 
 import { AppModule } from '../src/app.module.js';
-import { installColamsGate } from '../src/colams-gate.js';
+import { installColamsGate } from '../src/security/colams-gate.js';
 import type { RelayConfig } from '../src/config.js';
-import { setupDocumentation } from '../src/docs.js';
-import { createLogger } from '../src/logger.js';
-import { RelayService } from '../src/relay.service.js';
-import { createTunnelHub } from '../src/tunnel-hub.js';
+import { setupDocumentation } from '../src/controllers/docs.js';
+import { createLogger } from '../src/infra/logger.js';
+import { RelayService } from '../src/tunnel/relay.service.js';
+import { createTunnelHub } from '../src/tunnel/tunnel-hub.js';
 
 const config: RelayConfig = {
   port: 0,
@@ -25,6 +25,15 @@ const config: RelayConfig = {
   maxConns: 20,
   logLevel: 'silent',
   docsEnabled: true,
+  debugEnabled: false,
+  egressCheckUrl: '',
+  egressCheckMethod: 'GET',
+  maxConnsPerIp: 0,
+  connectRatePerMinute: 0,
+  trustProxyHops: 0,
+  egressProxies: [],
+  egressProxyHosts: null,
+  regionRouting: { param: 'region', routes: {} },
 };
 
 describe('NestJS relay HTTP + Swagger/Knife4j', () => {
@@ -102,6 +111,8 @@ describe('NestJS relay HTTP + Swagger/Knife4j', () => {
     expect(Object.keys(doc.paths)).toEqual(expect.arrayContaining(['/healthz', '/tunnel']));
     expect(doc.paths['/healthz']).toHaveProperty('get');
     expect(doc.paths['/tunnel']).toHaveProperty('get');
+    // OpenAPI 只保留 GET 一个 operation；实际 HTTP 路由仍由 @All() 处理所有方法。
+    expect(Object.keys(doc.paths['/tunnel'] as Record<string, unknown>)).toEqual(['get']);
     const components = (res.body as { components?: { securitySchemes?: Record<string, unknown> } }).components;
     expect(components?.securitySchemes?.['relay-token']).toBeDefined();
   });
@@ -123,7 +134,7 @@ describe('NestJS relay HTTP + Swagger/Knife4j', () => {
   it('Nest 的 http.Server 确实把 WebSocket upgrade 交给了 TunnelHub', async () => {
     const rejected = await new Promise<number | undefined>((resolve) => {
       const ws = new WebSocket(wsUrl, { headers: { 'X-Relay-Colams': config.colams, Authorization: 'Bearer wrong' } });
-      ws.on('unexpected-response', (req, res) => {
+      ws.on('unexpected-response', (_req, res) => {
         res.resume();
         ws.terminate();
         resolve(res.statusCode);
@@ -148,7 +159,7 @@ describe('NestJS relay HTTP + Swagger/Knife4j', () => {
   it('WebSocket upgrade 缺少 X-Relay-Colams → 403（即使 Bearer 正确）', async () => {
     const status = await new Promise<number | undefined>((resolve) => {
       const ws = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${config.token}` } });
-      ws.on('unexpected-response', (req, res) => {
+      ws.on('unexpected-response', (_req, res) => {
         res.resume();
         ws.terminate();
         resolve(res.statusCode);

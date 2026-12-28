@@ -2,8 +2,11 @@
 
 Koyeb Web Service 端：在 443 上接受 WebSocket `/tunnel`，经 `X-Relay-Colams`（以及可选的 Bearer Token）鉴权、目标域名/端口校验和私网检查后，把 WebSocket 二进制帧还原成到目标服务器的原始 TCP 字节流。它不解密 TLS。
 
+- 文档索引：[docs/README.md](docs/README.md)
 - 在线文档/契约入口与使用示例：[docs/中继使用文档.md](docs/中继使用文档.md)
+- 客户端配置与项目特有支持：[docs/客户端配置与特有支持.md](docs/客户端配置与特有支持.md)
 - 协议 v1 单一契约：[docs/协议-v1-契约规范.md](docs/协议-v1-契约规范.md)、[protocol-v1.json](protocol-v1.json)
+- 通用出网探针（可选诊断路由）：[docs/egress-region-placement.md](docs/egress-region-placement.md)
 
 ## 技术栈与目录
 
@@ -13,21 +16,33 @@ Koyeb Web Service 端：在 443 上接受 WebSocket `/tunnel`，经 `X-Relay-Col
 - Vitest；`npm run build` 通过 Nest CLI 输出 `dist/main.js`
 
 ~~~text
-仓库根（原 relay/）
-  src/main.ts                 读配置 → 创建 Nest → colams 门禁 → 文档 → 监听 0.0.0.0:$PORT
-  src/app.module.ts           DynamicModule：controllers + RELAY_CONFIG + RelayService
-  src/relay.service.ts        启动时把 TunnelHub.handleUpgrade 挂到 http.Server 的 'upgrade'
-  src/tunnel-hub.ts           升级鉴权、域名/端口校验、SSRF、隧道状态机
-  src/colams-gate.ts         X-Relay-Colams 全局门禁（HTTP middleware 与最前面的升级检查）
-  src/health.controller.ts    GET /healthz
-  src/tunnel.controller.ts    /tunnel 普通 HTTP → 426，并在 OpenAPI 中文档化
-  src/docs.ts                 DocumentBuilder + SwaggerModule + knife4jSetup
-  src/config.ts               环境变量解析、LIMITS 与参考域名清单
-  src/host-policy.ts          主机名规范化与后缀白名单
-  src/ip.ts                   公网 IP 判断（IPv4 + IPv6 + IPv4-mapped）
-  src/logger.ts               一行一条 JSON 日志
-  test/*.spec.ts              Vitest：5 个文件、46 项测试
-  Dockerfile                  多阶段构建
+仓库根
+  src/main.ts                        读配置 → 创建 Nest → colams 门禁 → 区域路由 → 文档 → 监听 0.0.0.0:$PORT
+  src/app.module.ts                  DynamicModule：controllers + RELAY_CONFIG + RelayService
+  src/config.ts                      环境变量解析、LIMITS 与生产安全基线
+  src/controllers/
+    health.controller.ts             GET /healthz
+    tunnel.controller.ts             /tunnel 普通 HTTP → 426，并在 OpenAPI 中文档化
+    debug.controller.ts              可选 /debug/egress 通用出网探针（默认关闭）
+    metrics.controller.ts            GET /metrics（Prometheus 文本，受 colams 门禁）
+    docs.ts                          DocumentBuilder + SwaggerModule + knife4jSetup
+  src/tunnel/
+    relay.service.ts                 生命周期与 http.Server 'upgrade' 挂载
+    tunnel-hub.ts                    升级鉴权、域名/端口校验、SSRF、隧道状态机
+  src/gateway/
+    region-router.ts                 ?region= 转发 HTTP 与 WebSocket Upgrade
+    egress-proxy.ts                  会话粘性上游出口代理（HTTP CONNECT）
+    connection-limits.ts             每 IP 并发/建连速率限制与 X-Forwarded-For 解析
+  src/security/
+    colams-gate.ts                   X-Relay-Colams 全局门禁
+    host-policy.ts                   主机名规范化与后缀白名单
+    ip.ts                            公网 IP 判断（IPv4 + IPv6 + IPv4-mapped）
+  src/infra/
+    logger.ts                        一行一条 JSON 日志
+    metrics.ts                       Prometheus 文本指标注册表
+  test/*.spec.ts                     Vitest：11 个文件、81 项测试
+  docs/                              使用、协议、优化、客户端配置与历史文档
+  Dockerfile                         多阶段构建
 ~~~
 
 ## 本地运行
@@ -46,36 +61,48 @@ curl -sS http://127.0.0.1:8000/api-json | jq '.info.title'
 开发时可用 `npm run start:dev`。只有 `RELAY_COLAMS` 是建议设置的；不设 `RELAY_TOKEN` 时只靠 `X-Relay-Colams` 门禁。
 
 ~~~bash
-npm test               # 46 项，5 个文件，不需要外网
+npm test               # 81 项，11 个文件，不需要外网
 npm run typecheck      # tsc --noEmit（src + test）
 ~~~
 
-测试注入假 DNS、本地 echo TCP server 和本地 WebSocket，不发出外网连接。覆盖：token/401、域名白名单与默认全放行、端口白名单、全部 DNS 结果的私网检查、带 URL 分隔符的 host、协议误用错误码、`X-Relay-Colams` 门禁与文档豁免、超时、最大并发、32 KiB 分帧、心跳，以及 Nest HTTP、Swagger UI、`/api-json`、Knife4j 的 e2e。
+测试注入假 DNS、本地 echo TCP server、本地 CONNECT 代理和本地 WebSocket，不发出外网连接。覆盖：token/401、域名白名单与默认全放行、端口白名单、全部 DNS 结果的私网检查、带 URL 分隔符的 host、协议误用错误码、`X-Relay-Colams` 门禁与文档豁免、超时、最大并发、32 KiB 分帧、心跳、背压、握手阶段 ping 保活与绝对上限、每 IP 并发/速率限制、会话粘性出口代理、区域网关 HTTP/Upgrade 转发、Prometheus 指标、`protocol-v1.json` 契约全量校验（限制常量/关闭码/14 个错误码/豁免路径/新增常量）、`/debug/egress` 探针配置与行为，以及 Nest HTTP、Swagger UI、`/api-json`、Knife4j 的 e2e。
 
 ## 环境变量
 
 | 变量 | 必填 | 默认 | 说明 |
 | --- | --- | --- | --- |
 | `PORT` | 否 | `8000` | Koyeb 注入的端口。进程固定监听 `0.0.0.0:$PORT`。 |
-| `RELAY_COLAMS` | 否 | `colams` | **唯一建议设置的变量**。除豁免路径外的所有 HTTP 请求与 WebSocket Upgrade 必须带 `X-Relay-Colams: <值>`，否则 403。空白值启动失败；建议用 Koyeb Secret 设成随机值。 |
+| `RELAY_COLAMS` | 否（生产必填） | `colams`（生产不可用默认值） | 除豁免路径外的所有 HTTP 请求与 WebSocket Upgrade 必须带 `X-Relay-Colams: <值>`，否则 403。空白值启动失败；`NODE_ENV=production` 时使用默认值会直接启动失败，请用 Koyeb Secret 设成随机值。 |
 | `RELAY_TOKEN` | 否 | 未设置 | 可选。非空且不含空白即可（没有最小长度）。设置后 `/tunnel` 升级还必须带 `Authorization: Bearer <RELAY_TOKEN>`；不设置则跳过 Bearer 校验，只有 colams 门禁。 |
 | `RELAY_ALLOWED_HOSTS` | 否 | 允许所有合法域名 | 逗号分隔的域名**后缀**；`qq.com` 同时匹配 `qq.com` 与 `*.qq.com`；也接受 `.qq.com` / `*.qq.com`。不接受 IP 字面量。**不设置（或设为 `*` / 空值）时允许所有合法域名**；设置具体清单时只允许清单内的域名及其子域。 |
 | `RELAY_ALLOWED_PORTS` | 否 | `443,80` | 逗号分隔的目标端口（1–65535 的整数）。 |
-| `RELAY_MAX_CONNS` | 否 | `256` | 同时活动的 WebSocket 隧道上限；超限的新升级返回 HTTP 503（带 `Retry-After: 5`）。 |
+| `RELAY_MAX_CONNS` | 否 | `64` | 全局同时活动的 WebSocket 隧道上限；超限的新升级返回 HTTP 503（带 `Retry-After: 5`）。适配 Koyeb 低配实例的保守默认值，可按实测调整。 |
+| `RELAY_MAX_CONNS_PER_IP` | 否 | `32` | 每个客户端 IP 的最大活动连接数；超限升级返回 429 `{"error":"max_connections_per_ip"}`；`0` 关闭。 |
+| `RELAY_CONNECT_RATE_PER_MINUTE` | 否 | `120` | 每个客户端 IP 每分钟最大升级尝试数；超限返回 429 `{"error":"rate_limited"}`；`0` 关闭。 |
+| `RELAY_TRUST_PROXY_HOPS` | 否 | `1` | 从 `X-Forwarded-For` 右侧数第几项作为客户端 IP（只信任边缘代理追加部分）；直连部署（无前置代理）请设 `0`。 |
+| `RELAY_EGRESS_PROXIES` | 否 | 未设置 | 可选上游出口代理，逗号分隔 `http://[user:pass@]host:port`。配置后目标连接经 HTTP CONNECT 走代理；同一 `sessionId`（`X-Relay-Session` 或 connect 帧 `sessionId`）固定同一代理，实现会话粘性出口。 |
+| `RELAY_EGRESS_PROXY_HOSTS` | 否 | 全部目标 | 仅这些域名后缀走出口代理；不设置或 `*` 时配置了代理即所有目标都走。 |
+| `RELAY_REGIONS` | 否 | 未设置 | JSON 对象 `{"us":"https://relay-us.example.com", ...}`；配置后网关按 `?region=<id>` 把 HTTP 与 Upgrade 转发给对应区域 relay。 |
+| `RELAY_REGION_PARAM` | 否 | `region` | 区域路由查询参数名。 |
 | `LOG_LEVEL` | 否 | `info` | `debug` / `info` / `warn` / `error` / `silent`。 |
-| `RELAY_DOCS_ENABLED` | 否 | `true` | 是否挂载 Swagger UI、`/api-json` 与 Knife4j；`false` 时这些路径 404。 |
+| `RELAY_DOCS_ENABLED` | 否 | 非生产 `true`；生产 `false` | 是否挂载 Swagger UI、`/api-json` 与 Knife4j；`false` 时这些路径 404。生产需要在线文档时显式设为 `true`。 |
+| `RELAY_DEBUG_ENABLED` | 否 | `false` | 是否挂载 `/debug/egress` 通用出网探针诊断路由；仍需 `X-Relay-Colams` 门禁。设为 `true` 但未配置 `RELAY_EGRESS_CHECK_URL` 时路由仍不挂载（404）。 |
+| `RELAY_EGRESS_CHECK_URL` | 否 | 未设置 | 仅调试：`/debug/egress` 向上游请求的探针地址，必须是 `http:` 或 `https:`；不内置任何第三方地址。 |
+| `RELAY_EGRESS_CHECK_METHOD` | 否 | `GET` | 仅调试：探针请求方法，只允许 `GET` / `POST`。 |
 
 **最小配置**：只设 `RELAY_COLAMS=<随机值>` 即可启动；请求带 `X-Relay-Colams: <同样的值>`。默认 `colams` 很弱，只适合当过滤误扫的门槛。
 
+**生产安全基线（`NODE_ENV=production`，Dockerfile 已设置）**：`RELAY_COLAMS` 必须是非默认随机值，否则启动失败；`RELAY_DOCS_ENABLED` 未显式设置时默认关闭；未设 `RELAY_TOKEN`、未设 `RELAY_ALLOWED_HOSTS`、非生产环境使用默认 `colams`、生产开启文档等情况会在启动日志记录 warning（不打印具体值）。
+
 > 客户端注意：桌面端独立仓库中只要 wsUrl 非空就认为 relay 已配置。`RELAY_TOKEN` 只有 relay 侧设置时才需要同步填到桌面界面；留空时请求不带 `Authorization`。桌面端只从环境变量读 `RELAY_COLAMS`（无界面字段），必须与 relay 一致。
 
-内置参考清单（`src/config.ts` 的 `DEFAULT_ALLOWED_HOSTS`，需要收紧时复制到 `RELAY_ALLOWED_HOSTS` 使用；**不设置该变量时默认允许所有合法域名，本清单不自动生效**）：
+域名参考清单（需要收紧时复制到 `RELAY_ALLOWED_HOSTS` 使用；**不设置该变量时默认允许所有合法域名，本清单不自动生效**）：
 
 ~~~text
 qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,tencent.com,tencent-cloud.net,tencent-cloud.com,tencentcs.com,tencentcloudapi.com,myqcloud.com,qcloud.com,tencentmusic.com,tencentvideo.com,workbuddy.cn,workbuddy.ai,codebuddy.cn,codebuddy.ai
 ~~~
 
-启动时任何非法配置会打印具体错误并退出（错误信息不打印环境变量的值）。日志里出现 `HOST_NOT_ALLOWED` 时，日志中的 `host` 可以用来按实际流量补 `RELAY_ALLOWED_HOSTS` 清单。
+启动时任何非法配置会打印具体错误并退出（错误信息不打印环境变量的值）。默认 `colams`、未设置 `RELAY_TOKEN` 等情况会记录 `weak_colams` / `auth_disabled` 警告（不记录具体值）。日志里出现 `HOST_NOT_ALLOWED` 时，日志中的 `host` 可以用来按实际流量补 `RELAY_ALLOWED_HOSTS` 清单。
 
 ## HTTP 路由与文档入口
 
@@ -89,13 +116,17 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 | `GET /api-json`、`GET /api-yaml` | OpenAPI 3.0 JSON / YAML（文档开启时）。 |
 | `GET /doc.html` | Knife4j UI（文档开启时）。 |
 | `GET /services.json` | Knife4j 的服务配置（文档开启时）。 |
+| `GET /metrics` | Prometheus 文本格式指标（含活动隧道数、拒绝原因、错误码、字节数、DNS/连接尝试、背压、出口代理等）；**不豁免** `X-Relay-Colams`，不列入 OpenAPI。 |
+| `/debug/egress`（任意方法） | 仅当 `RELAY_DEBUG_ENABLED=true` 且配置了 `RELAY_EGRESS_CHECK_URL` 时存在（否则 404）；**不豁免** `X-Relay-Colams`（缺失/错误 403）。按配置的方法请求探针并原样返回上游状态码、`content-type` 与正文（附 `cache-control: no-store`）；上游失败/超时 10s 返回 `502 {"error":"debug_egress_failed"}`。详见 [docs/egress-region-placement.md](docs/egress-region-placement.md)。 |
 
 `X-Relay-Colams` **豁免**的路径：`/healthz`、`/api`、`/api/*`、`/api-json`、`/api-yaml`、`/doc.html`、`/services.json`、`/favicon.ico`、`/robots.txt`、`/assets/*`。文档入口及静态资源不需要 `X-Relay-Colams`。
 
 - 只有一份由 controller/DTO 装饰器生成的 OpenAPI 文档；Knife4j 读取同一份 `/api-json`。`RELAY_DOCS_ENABLED=false` 时这些路径不再挂载（404）。
 - OpenAPI 里声明了 `relay-token` HTTP Bearer securityScheme；`X-Relay-Colams` 没有作为 securityScheme 建模。Swagger UI 的 **Authorize** 只能设 Bearer，不会自动带 `X-Relay-Colams`。
 - **Swagger / Knife4j 的 Try it out 不能做 WebSocket Upgrade**：普通 HTTP 打到 `/tunnel` 时，带对 colams 才会得到 426。不带 colams 的 Try it out 会先被门禁拦成 403。真正调用请用「隧道协议」或 [docs/中继使用文档.md](docs/中继使用文档.md) 里的 Node `ws` 示例。
-- 因 `@All()` 会把 `/tunnel` 展开成 7 个 HTTP method；它们都只是 426 的文档化视图，不影响 WebSocket 入口。
+- `/tunnel` 的实际 HTTP 路由由 `@All()` 处理（所有普通 HTTP 方法都返回 426）；OpenAPI 文档只保留一个 `GET` operation，避免 7 个重复 method 的噪音。`/debug/egress` 不列入 OpenAPI。
+
+**区域路由（可选）**：配置 `RELAY_REGIONS` 后，任何带 `?<RELAY_REGION_PARAM>=<id>` 的 HTTP 请求或 WebSocket Upgrade 在通过 `X-Relay-Colams` 门禁后转发给对应区域 relay；不带/空参数在当前实例本机处理；未知 region → 400 `{"error":"unknown_region",...}`；转发失败/超时 → 502 `{"error":"region_forward_failed",...}`。转发时会剔除区域查询参数，保留其他查询参数与鉴权头。
 
 ## 隧道协议 v1
 
@@ -103,13 +134,13 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 
 ~~~text
 1. 带 X-Relay-Colams: <值>（设置了 RELAY_TOKEN 时再带 Authorization: Bearer <值>）完成 WebSocket Upgrade
-2. client 发文本帧：{"type":"connect","host":"www.qq.com","port":443}
-3. relay 校验 host（合法域名；设置 RELAY_ALLOWED_HOSTS 清单时还要命中后缀）与 port 白名单 → DNS → 私网检查 → 直连已校验的 IP
+2. client 发文本帧：{"type":"connect","host":"www.qq.com","port":443}（可选 `sessionId`，或升级头 `X-Relay-Session`，用于出口代理会话粘性）
+3. relay 校验 host（合法域名；设置 RELAY_ALLOWED_HOSTS 清单时还要命中后缀）与 port 白名单 → DNS → 私网检查 → 直连已校验的 IP（配置了出口代理且目标命中时改经 HTTP CONNECT 代理连接该 IP）
 4. relay 发文本帧：{"type":"connected"}
 5. 之后双方只发二进制帧，承载原始 TCP 字节
 ~~~
 
-- 首帧必须是 `connect`，等待上限 10s；成功前不要发目标数据。
+- 首帧必须是 `connect`；`awaiting_connect` 阶段空闲上限 10s，服务端每 5s 发 WS ping，收到 pong 会重置空闲计时，但绝对最大等待 5 分钟（`poolPingIntervalMs` / `awaitingMaxLifetimeMs`）；成功前不要发目标数据。
 - 失败时 relay 会发文本帧 `{"type":"error","code":"...","message":"..."}` 并关闭 WebSocket。`message` 只供人读，控制逻辑用 `code`。
 - 正常关闭：1000（目标关闭）或 1001（服务端关停）。
 
@@ -118,14 +149,14 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 | `code` | 含义 | WS close code |
 | --- | --- | --- |
 | `INVALID_JSON` | 首帧不是合法 JSON | 1002 |
-| `INVALID_MESSAGE` | 首帧不是 `{"type":"connect","host":...,"port":...}`，或首帧是二进制帧 | 1002 |
+| `INVALID_MESSAGE` | 首帧不是 `{"type":"connect","host":...,"port":...}`、首帧是二进制帧，或 `sessionId` 非法（1–128 个可打印非空格字符） | 1002 |
 | `HOST_NOT_ALLOWED` | host 非法（IP 字面量 / 格式不合法），或设置了 `RELAY_ALLOWED_HOSTS` 清单且 host 不在其中 | 1008 |
 | `PORT_NOT_ALLOWED` | 端口不在 `RELAY_ALLOWED_PORTS` 内 | 1008 |
 | `DNS_FAILED` | DNS 失败、超时、无结果或结果过多（> 16 条） | 1008 |
 | `PRIVATE_ADDRESS` | DNS 的任一解析结果不是公网地址 | 1008 |
 | `CONNECT_TIMEOUT` | 目标 TCP 连接在 15s 总预算内未成功 | 1008 |
 | `CONNECT_FAILED` | 目标 TCP 连接失败（非超时） | 1008 |
-| `HANDSHAKE_TIMEOUT` | Upgrade 后 10s 内没有 `connect` 首帧 | 1008 |
+| `HANDSHAKE_TIMEOUT` | Upgrade 后空闲等待超时（默认 10s，pong 可重置）或超过 `awaitingMaxLifetimeMs`（默认 5 分钟） | 1008 |
 | `NOT_CONNECTED` | 收到 `connected` 之前发了数据帧 | 1002 |
 | `UNEXPECTED_TEXT` | `connected` 之后发了文本帧（只允许二进制帧） | 1002 |
 | `BACKPRESSURE` | client → 目标待写队列超过 1 MiB（与协议 v1 契约一致） | 1013 |
@@ -133,6 +164,8 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 | `INTERNAL_ERROR` | 未预期的服务端错误 | 1011 |
 
 > 超过 maxPayload（32 KiB）的消息由 `ws` 库以 close code 1009 关闭，不走上面的 JSON error 帧。
+
+> HTTP Upgrade 拒绝：403（colams）、401（Bearer）、503（全局 `RELAY_MAX_CONNS`）、429（每 IP 并发或速率限制，带 `Retry-After: 60`）、400（未知 region，JSON `unknown_region`）；区域转发失败返回 502 `region_forward_failed`。
 
 ### 诊断日志（DNS / 连接）
 
@@ -155,14 +188,17 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 
 | 项目 | 值 |
 | --- | --- |
-| Upgrade → 首帧 `connect` 超时 | 10s |
+| Upgrade → 首帧 `connect` 空闲超时 | 10s；`awaiting_connect` 阶段每 5s ping 保活，pong 重置空闲计时；绝对最大等待 5 分钟 |
 | `connect` → TCP 连接成功的总预算 | 15s（多 IP 共享；优先 IPv4，首个地址 60% 预算） |
 | 最大 WebSocket 消息（maxPayload） | 32 KiB；relay 读取目标的块也按 32 KiB 切片下发 |
 | 下发 client 背压 | `ws.bufferedAmount >= 1 MiB` 时 pause 目标 socket；降至 <= 256 KiB 时 resume |
 | client → 目标背压 | `target.write()` 返回 false 时把后续帧排入待写队列，等 `drain` 冲刷；**不调用 `ws.pause()`**，确保 pong 与控制帧可读；队列超过 1 MiB 发 `BACKPRESSURE` 并以 1013 关闭 |
 | 心跳 | 每 25s 发 WS ping；一个周期内没 pong 就 terminate（客户端 ws 默认自动 pong） |
 | DNS 结果数上限 | 16 |
-| 最大并发 | `RELAY_MAX_CONNS`（默认 256） |
+| 全局最大并发 | `RELAY_MAX_CONNS`（默认 64） |
+| 每 IP 并发 / 速率限制 | 默认 32 条活动连接、120 次/分钟升级尝试（`0` 关闭）；从 `X-Forwarded-For` 右侧按 `RELAY_TRUST_PROXY_HOPS` 取客户端 IP |
+| 自适应出口 | 可选 `RELAY_EGRESS_PROXIES`：HTTP CONNECT 上游代理，按 `sessionId` rendezvous hashing 保持会话粘性；`RELAY_EGRESS_PROXY_HOSTS` 可只让指定后缀走代理 |
+| 区域网关 | 可选 `RELAY_REGIONS` + `RELAY_REGION_PARAM`（默认 `region`）：把命中 region 的 HTTP/Upgrade 转发到区域 relay |
 
 SSRF 关键点：先对**所有** DNS 结果做 `isPublicAddress`；任一不通过就整单拒绝；随后用已校验的 **IP**（不再 hostname）调用 `net.connect`，避免二次解析。host 规范化用 `domainToASCII`，并先拒绝 `/ : ? @` 等 URL 分隔字符与 IP 字面量。
 
@@ -213,7 +249,7 @@ koyeb deploy . colams/relay \\
 - CLI 上传的目录就是构建上下文，所以在仓库根执行 `koyeb deploy .`，不需要 Work directory 覆盖。
 - 如要用桌面端：另建一个 `RELAY_TOKEN` secret（例如 `koyeb secrets create relaytoken ...`），并在 deploy 时加 `--env 'RELAY_TOKEN={{secret.relaytoken}}'`；桌面界面填同一个 token（relay 不设 `RELAY_TOKEN` 时桌面端可留空）。
 - 免费/旧 Starter 只能选 FRA / WAS；付费区域先测延迟。
-- 文档默认开启；不需要在线文档时设 `RELAY_DOCS_ENABLED=false`。
+- `NODE_ENV=production`（Dockerfile 已设置）时 `RELAY_COLAMS` 必须是随机非默认值；文档默认关闭（需要时显式 `RELAY_DOCS_ENABLED=true`）；建议同时设置 `RELAY_TOKEN` 与 `RELAY_ALLOWED_HOSTS`。
 - 不要把 token 直接塞命令行或 URL；用 Secret 引用；也不要在日志/回复里打印。
 
 ### 部署后验证
@@ -230,16 +266,62 @@ curl -sS "$BASE/api-json" | jq '.info, (.paths | keys)'   # 含 /healthz 与 /tu
 - 不带 `X-Relay-Colams` 的 `/tunnel` / 未知路径 → 403；带对是 426（普通 HTTP）或进入 Upgrade。
 - 遇到 `{"code":10,"message":"invalid request",...}` 不是 relay 的响应（它以 `{"error":"..."}` / `{"ok":true}` 为主）；核对是否用对了当前 Service URL/route，别用旧服务域名。`502 Service unavailable` 则说明实例未就绪/Health Check 未过，先看 Deployments 日志。
 
+### Koyeb 优化配置（区域出口、上游出口代理、限流与指标）
+
+以下几项都是可选的；只部署单实例时保持默认即可。
+
+#### 1. 多区域出口（区域网关）
+
+不同 Koyeb Region 部署同一镜像的区域 relay 节点，再在一个网关 relay 上配置 `RELAY_REGIONS`（值为各区域节点的 Koyeb Service URL）：
+
+~~~bash
+# 仅网关节点需要：区域 id → 区域 relay 基础 URL（http/https，不带路径/凭据）
+RELAY_REGIONS='{"us":"https://<us-service>.koyeb.app","sg":"https://<sg-service>.koyeb.app"}'
+RELAY_REGION_PARAM=region
+~~~
+
+- 每个区域节点与网关必须使用相同的 `RELAY_COLAMS`（以及按需相同的 `RELAY_TOKEN`、`RELAY_ALLOWED_HOSTS` 等）；区域节点**不要**配置 `RELAY_REGIONS`。
+- 客户端/探针把 region 放在连接 URL 上：`wss://<gateway>/tunnel?region=us`、`/healthz?region=us`、`/debug/egress?region=us`；不带 region 时由网关本机处理。
+- 网关按 region 转发 HTTP 与 WebSocket Upgrade，剔除 region 查询参数并保留其他参数和鉴权头；未知 region 返回 400 `unknown_region`，转发失败返回 502 `region_forward_failed`。
+- 区域出口由该区域 Koyeb 节点的实际网络出口决定，`placement` 仍是**不可用**的（Cloudflare Workers 专属）；按需在区域节点上设置 `RELAY_TRUST_PROXY_HOPS=2` 以正确解析经网关与 Koyeb 边缘追加后的客户端 IP。
+- 详见 [docs/egress-region-placement.md](docs/egress-region-placement.md)。
+
+#### 2. 会话粘性出口代理（固定/多出口上游）
+
+当按出口 IP 校验的签名 URL 间歇失败时，可让部分或全部目标经部署方提供的 HTTP CONNECT 上游代理出网：
+
+~~~bash
+RELAY_EGRESS_PROXIES='http://proxy-a.example.com:3128,http://user:pass@proxy-b.example.com:3128'
+# 只让命中后缀的目标走代理；不设或设为 * 时所有目标都走代理
+RELAY_EGRESS_PROXY_HOSTS='signed.example.com,cdn.example.com'
+~~~
+
+- 客户端在升级头带稳定的 `X-Relay-Session: <1-128 个可打印非空格字符>`，或在 connect 帧里带 `"sessionId"`；同一 sessionId 通过 rendezvous hashing 固定到同一代理，代理列表不变时重连仍粘性。
+- 未带 sessionId 时使用列表中的第一个代理；未配置代理时直连目标。代理 URL 只支持 `http://[user:pass@]host:port`，不会记录含凭据的 URL。
+- 只支持标准 HTTP CONNECT；代理出口 IP 的稳定性由代理服务保证，relay 侧通过 [docs/relay-服务端优化方案.md](docs/relay-服务端优化方案.md) 说明取舍。
+
+#### 3. 限流、生产安全与指标
+
+- 默认 `RELAY_MAX_CONNS=64`、`RELAY_MAX_CONNS_PER_IP=32`、`RELAY_CONNECT_RATE_PER_MINUTE=120`；按 Koyeb 实例规格与压测结果调整，`0` 可关闭每 IP 限制。
+- `RELAY_TRUST_PROXY_HOPS` 默认 `1`（Koyeb 边缘代理场景；直连部署设为 `0`，避免伪造 `X-Forwarded-For`）。
+- 生产环境必须设置随机 `RELAY_COLAMS`；建议同时设置 `RELAY_TOKEN`、`RELAY_ALLOWED_HOSTS`，并保持 `RELAY_DOCS_ENABLED=false`。
+- 指标：`curl -H "X-Relay-Colams: $RELAY_COLAMS" https://<gateway>/metrics` 返回 Prometheus 文本（活动连接、升级拒绝原因、错误码、字节、DNS/连接尝试、背压、出口代理尝试等）；`/metrics` 不豁免 colams 门禁。
+- 客户端侧（桌面端仓库）的自动重连与预热池 TTL 扩展不在此仓库内；服务端已完成握手阶段 ping 保活与绝对上限。平台 scale-to-zero 场景仍建议客户端重试，或按需使用常驻实例。
+
 ### 上线检查清单
 
 - [ ] `GET /healthz` 返回 200 `{"ok":true}`。
+- [ ] `NODE_ENV=production` 时未使用默认 `RELAY_COLAMS`（启动不报错）；`RELAY_DOCS_ENABLED` 显式设置符合预期。
 - [ ] `/api`、`/api-json`、`/doc.html` 可达；或已设 `RELAY_DOCS_ENABLED=false` 确认 404。
+- [ ] `/metrics` 不带 `X-Relay-Colams` 返回 403、带对返回 200 且包含 `relay_connections_active`。
+- [ ] 未配置调试探针时 `/debug/egress` 返回 404；验收完成后保持 `RELAY_DEBUG_ENABLED=false`。
 - [ ] 不带 `X-Relay-Colams` 的 `/tunnel` / 未知路径 403；`/healthz` 与文档入口不带 Header 仍 200。
 - [ ] 设了 `RELAY_TOKEN` 时，无/错 Bearer 的升级 401；URL 查询串里的 token 不通过。
 - [ ] 设置 `RELAY_ALLOWED_HOSTS` 清单时，清单外域名返回 `HOST_NOT_ALLOWED`；不设时任意合法域名（如 `www.qq.com:443`）都能连，IP 字面量仍返回 `HOST_NOT_ALLOWED`；`169.254.169.254`、`127.0.0.1` 等解析结果返回 `PRIVATE_ADDRESS`。
 - [ ] 正确的 WS 客户端对 `www.qq.com:443` 发送 `connect`，收到 `connected`；随后由 local-proxy 做完整 TLS 验收。
+- [ ] 若配置了 `RELAY_REGIONS`：`/healthz?region=<id>` 到达对应区域节点、未知 region 返回 400；若配置了出口代理：同一 sessionId 多次连接走同一代理且目标可达。
 - [ ] Koyeb 日志是 JSON 行，只有 host/port/result/code 等，不含 token、URL 路径、查询串、Cookie、请求体。
-- [ ] 实例数 1；免费实例 1 小时 scale-to-zero、30 分钟 keepalive 的效果未验证（keepalive 未实现）。
+- [ ] 免费实例 1 小时 scale-to-zero 唤醒耗时已实测（平台侧保活未实现；握手阶段 WS 保活已支持）；长连接场景优先使用常驻实例。
 
 ## 已知问题（审计）
 

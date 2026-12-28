@@ -8,10 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocket } from 'ws';
 import type { RawData } from 'ws';
 
-import { createTunnelHub, isAuthorizedHeader, tokenMatches } from '../src/tunnel-hub.js';
-import type { ConnectTcpFn, LookupFn, LookupRecord } from '../src/tunnel-hub.js';
-import { createLogger } from '../src/logger.js';
-import type { AppLogger } from '../src/logger.js';
+import { createTunnelHub, isAuthorizedHeader, tokenMatches } from '../src/tunnel/tunnel-hub.js';
+import type { ConnectTcpFn, LookupFn, LookupRecord } from '../src/tunnel/tunnel-hub.js';
+import { createLogger } from '../src/infra/logger.js';
+import type { AppLogger } from '../src/infra/logger.js';
 import { LIMITS } from '../src/config.js';
 import type { RelayConfig, RelayLimits } from '../src/config.js';
 
@@ -42,6 +42,15 @@ function makeConfig(overrides: Partial<RelayConfig> = {}): RelayConfig {
     maxConns: 20,
     logLevel: 'silent',
     docsEnabled: true,
+    debugEnabled: false,
+    egressCheckUrl: '',
+    egressCheckMethod: 'GET',
+    maxConnsPerIp: 0,
+    connectRatePerMinute: 0,
+    trustProxyHops: 0,
+    egressProxies: [],
+    egressProxyHosts: null,
+    regionRouting: { param: 'region', routes: {} },
     ...overrides,
   };
 }
@@ -200,8 +209,8 @@ function bearerHeaders(): Record<string, string> {
   return { Authorization: `Bearer ${TOKEN}` };
 }
 
-async function openAuthorized(url: string): Promise<WebSocket> {
-  const ws = newWs(url, bearerHeaders());
+async function openAuthorized(url: string, extraHeaders: Record<string, string> = {}): Promise<WebSocket> {
+  const ws = newWs(url, { ...bearerHeaders(), ...extraHeaders });
   await once(ws, 'open');
   return ws;
 }
@@ -216,7 +225,7 @@ function wsHandshakeStatus(url: string, headers: Record<string, string> = {}, wi
       ws.terminate();
       reject(new Error('等待 WebSocket 升级结果超时'));
     }, 2000);
-    ws.on('unexpected-response', (req, res) => {
+    ws.on('unexpected-response', (_req, res) => {
       res.resume();
       if (settled) return;
       settled = true;
@@ -717,4 +726,161 @@ test('边界：端口 443 的允许子域和多个合法域名均按后缀规则
     assert.equal(JSON.parse(message.data.toString()).type, 'connected', host);
     ws.terminate();
   }
+});
+
+test('握手保活：自动 pong 使空闲连接跨过 handshakeTimeoutMs 后仍可完成 connect', async () => {
+  const echo = await startEcho();
+  const relay = await startRelay({
+    limits: { handshakeTimeoutMs: 80, poolPingIntervalMs: 30, awaitingMaxLifetimeMs: 1000 },
+    connectTcp: echoConnector(echo.port),
+  });
+  const ws = await openAuthorized(relay.wsUrl);
+  const messages = createMessageQueue(ws);
+  await delay(180);
+  assert.equal(ws.readyState, WebSocket.OPEN, '池保活期间连接应保持 OPEN');
+  ws.send(JSON.stringify({ type: 'connect', host: 'www.qq.com', port: 443 }));
+  const connected = await messages.next();
+  assert.equal(JSON.parse(connected.data.toString()).type, 'connected');
+  ws.terminate();
+});
+
+test('握手保活：不回复 pong 的客户端仍在 handshakeTimeoutMs 后收到 HANDSHAKE_TIMEOUT', async () => {
+  const relay = await startRelay({
+    limits: { handshakeTimeoutMs: 80, poolPingIntervalMs: 30, awaitingMaxLifetimeMs: 1000 },
+  });
+  const ws = new WebSocket(relay.wsUrl, {
+    headers: { 'X-Relay-Colams': COLAMS, ...bearerHeaders() },
+    autoPong: false,
+  });
+  await once(ws, 'open');
+  const messages = createMessageQueue(ws);
+  const started = Date.now();
+  const closed = once(ws, 'close') as Promise<[number, Buffer]>;
+  const message = await messages.next(2000);
+  assert.equal(JSON.parse(message.data.toString()).code, 'HANDSHAKE_TIMEOUT');
+  const [closeCode] = await closed;
+  assert.equal(closeCode, 1008);
+  assert.ok(Date.now() - started < 1000);
+});
+
+test('握手保活：超过 awaitingMaxLifetimeMs 的连接即使持续 pong 也会被关闭', async () => {
+  const relay = await startRelay({
+    limits: { handshakeTimeoutMs: 100, poolPingIntervalMs: 25, awaitingMaxLifetimeMs: 160 },
+  });
+  const ws = await openAuthorized(relay.wsUrl);
+  const messages = createMessageQueue(ws);
+  const started = Date.now();
+  const closed = once(ws, 'close') as Promise<[number, Buffer]>;
+  const message = await messages.next(2000);
+  assert.equal(JSON.parse(message.data.toString()).code, 'HANDSHAKE_TIMEOUT');
+  const [closeCode] = await closed;
+  assert.equal(closeCode, 1008);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 130 && elapsed < 1000, `关闭耗时应接近绝对上限，实际 ${elapsed}ms`);
+});
+
+test('每 IP 并发上限：同一 XFF 客户端第二条连接返回 429，其他 IP 不受影响，断开后释放', async () => {
+  const relay = await startRelay({
+    config: makeConfig({ maxConnsPerIp: 1, connectRatePerMinute: 0, trustProxyHops: 1 }),
+  });
+  const headersA = { ...bearerHeaders(), 'X-Forwarded-For': '198.51.100.10' };
+  const ws1 = await openAuthorized(relay.wsUrl, { 'X-Forwarded-For': '198.51.100.10' });
+  assert.equal(await wsHandshakeStatus(relay.wsUrl, headersA), 429);
+  const ws2 = await openAuthorized(relay.wsUrl, { 'X-Forwarded-For': '198.51.100.11' });
+  ws2.terminate();
+  ws1.terminate();
+  await delay(120);
+  const ws3 = await openAuthorized(relay.wsUrl, { 'X-Forwarded-For': '198.51.100.10' });
+  ws3.terminate();
+});
+
+test('每 IP 速率限制：超过每分钟尝试上限返回 429', async () => {
+  const relay = await startRelay({
+    config: makeConfig({ maxConnsPerIp: 0, connectRatePerMinute: 2, trustProxyHops: 0 }),
+  });
+  const ws1 = await openAuthorized(relay.wsUrl);
+  ws1.terminate();
+  await delay(30);
+  const ws2 = await openAuthorized(relay.wsUrl);
+  ws2.terminate();
+  await delay(30);
+  assert.equal(await wsHandshakeStatus(relay.wsUrl, bearerHeaders()), 429);
+});
+
+async function startConnectProxy(echoPort: number) {
+  const requests: string[] = [];
+  const sockets = new Set<net.Socket>();
+  const server = net.createServer((client) => {
+    sockets.add(client);
+    client.on('close', () => sockets.delete(client));
+    client.on('error', () => {});
+    let buffer = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const headerEnd = buffer.indexOf('\r\n\r\n');
+      if (headerEnd === -1) return;
+      const head = buffer.subarray(0, headerEnd).toString('latin1');
+      const rest = buffer.subarray(headerEnd + 4);
+      requests.push(head);
+      client.off('data', onData);
+      const upstream = net.connect({ host: '127.0.0.1', port: echoPort });
+      sockets.add(upstream);
+      upstream.on('close', () => sockets.delete(upstream));
+      upstream.on('error', () => client.destroy());
+      upstream.once('connect', () => {
+        client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (rest.length > 0) upstream.write(rest);
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+    };
+    client.on('data', onData);
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  cleanups.push(async () => {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  return { port: (server.address() as AddressInfo).port, requests };
+}
+
+test('出口代理：会话粘性经 CONNECT 代理连接并带 Basic 认证，不调用直连', async () => {
+  const echo = await startEcho();
+  const proxy = await startConnectProxy(echo.port);
+  let directCalls = 0;
+  const relay = await startRelay({
+    config: makeConfig({ egressProxies: [`http://user:pass@127.0.0.1:${proxy.port}`], egressProxyHosts: null }),
+    lookup: publicLookup,
+    connectTcp: async () => {
+      directCalls += 1;
+      throw new Error('配置了出口代理时不应直连');
+    },
+  });
+  const ws = await openAuthorized(relay.wsUrl, { 'X-Relay-Session': 'sess-alpha' });
+  const messages = createMessageQueue(ws);
+  ws.send(JSON.stringify({ type: 'connect', host: 'www.qq.com', port: 443 }));
+  const connected = await messages.next();
+  assert.equal(JSON.parse(connected.data.toString()).type, 'connected');
+  ws.send(Buffer.from('through-proxy'));
+  const echoed = await messages.next();
+  assert.equal(echoed.isBinary, true);
+  assert.equal(echoed.data.toString(), 'through-proxy');
+  assert.equal(directCalls, 0);
+  assert.equal(proxy.requests.length, 1);
+  assert.match(proxy.requests[0], /^CONNECT 93\.184\.216\.34:443 HTTP\/1\.1/);
+  assert.match(proxy.requests[0], /Proxy-Authorization: Basic /);
+  assert.match(relay.metrics.render(), /relay_egress_proxy_connections_total\{result="ok"\} 1/);
+  ws.terminate();
+});
+
+test('sessionId 校验：connect 帧含非法 sessionId → INVALID_MESSAGE / 1002', async () => {
+  const relay = await startRelay();
+  const { error, closeCode } = await connectExpectError(relay, {
+    type: 'connect',
+    host: 'www.qq.com',
+    port: 443,
+    sessionId: 'has space',
+  });
+  assert.equal(error.code, 'INVALID_MESSAGE');
+  assert.equal(closeCode, 1002);
 });

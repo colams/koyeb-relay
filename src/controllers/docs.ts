@@ -2,9 +2,8 @@ import type { INestApplication } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { knife4jSetup } from 'nestjs-knife4j-plus';
 
-export const SWAGGER_UI_PATH = 'api';
-export const OPENAPI_JSON_PATH = '/api-json';
-export const KNIFE4J_UI_PATH = '/doc.html';
+const SWAGGER_UI_PATH = 'api';
+const OPENAPI_JSON_PATH = '/api-json';
 
 const DESCRIPTION = [
   'Koyeb 端 WebSocket 原始 TCP 中继的 API 文档。',
@@ -14,13 +13,13 @@ const DESCRIPTION = [
   '- `GET /tunnel`：WebSocket 隧道入口；必须带 `Upgrade: websocket` 与 `X-Relay-Colams: <RELAY_COLAMS>`。设置了 `RELAY_TOKEN` 时还需 `Authorization: Bearer <RELAY_TOKEN>`。普通 HTTP 请求会返回 426。',
   '',
   '### 使用 WebSocket 隧道',
-  '1. 建立 `wss://colams.koyeb.app/tunnel`（Koyeb 控制台显示的 Service URL），Header 带 `X-Relay-Colams: <RELAY_COLAMS>`；设置了 `RELAY_TOKEN` 时再带 `Authorization: Bearer <RELAY_TOKEN>`。',
+  '1. 建立 `wss://<网关域名>/tunnel`（Koyeb 控制台显示的 Service URL），Header 带 `X-Relay-Colams: <RELAY_COLAMS>`；设置了 `RELAY_TOKEN` 时再带 `Authorization: Bearer <RELAY_TOKEN>`。',
   '2. 发送文本帧 `{"type":"connect","host":"www.qq.com","port":443}`。',
   '3. 收到 `{"type":"connected"}` 后，用二进制帧双向发送原始 TCP 字节。',
   '4. 失败时会收到 `{"type":"error","code":"...","message":"..."}`，随后连接关闭。',
   '',
   '> Swagger UI 的 Try it out 不能完成 WebSocket Upgrade；请用 Node `ws`、wscat 或 local-proxy。',
-  '> 完整说明见仓库的 `docs/中继使用文档.md` 与 `relay/README.md`。',
+  '> 完整说明见仓库的 `docs/中继使用文档.md` 与 `README.md`。',
 ].join('\n');
 
 /**
@@ -49,6 +48,14 @@ export async function setupDocumentation(app: INestApplication): Promise<void> {
     .build();
 
   const document = SwaggerModule.createDocument(app, config);
+  // /tunnel 的 HTTP 路由由 @All() 处理（所有普通 HTTP 方法都返回 426），
+  // 但 OpenAPI 里只保留一个 GET operation，避免 7 个重复 method 的噪音。
+  const tunnelPath = document.paths?.['/tunnel'] as Record<string, unknown> | undefined;
+  if (tunnelPath) {
+    for (const method of ['post', 'put', 'patch', 'delete', 'options', 'head', 'trace']) {
+      delete tunnelPath[method];
+    }
+  }
   SwaggerModule.setup(SWAGGER_UI_PATH, app, document, {
     customSiteTitle: 'Koyeb Proxy Relay API Docs',
     swaggerOptions: { persistAuthorization: true },

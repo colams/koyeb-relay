@@ -3,10 +3,11 @@ import type { Duplex } from 'node:stream';
 import { BeforeApplicationShutdown, Inject, Injectable, OnApplicationBootstrap, OnApplicationShutdown } from '@nestjs/common';
 import { HttpAdapterHost } from '@nestjs/core';
 
-import { RELAY_CONFIG } from './config.js';
-import type { RelayConfig } from './config.js';
-import { createLogger } from './logger.js';
-import type { AppLogger } from './logger.js';
+import { RELAY_CONFIG } from '../config.js';
+import type { RelayConfig } from '../config.js';
+import { createLogger } from '../infra/logger.js';
+import type { AppLogger } from '../infra/logger.js';
+import { Metrics } from '../infra/metrics.js';
 import { createTunnelHub } from './tunnel-hub.js';
 import type { TunnelHub } from './tunnel-hub.js';
 
@@ -20,6 +21,7 @@ export class RelayService implements OnApplicationBootstrap, BeforeApplicationSh
   private server: Server | null = null;
   private forceTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly logger: AppLogger;
+  private readonly metrics = new Metrics();
 
   private readonly onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
     this.hub?.handleUpgrade(req, socket, head);
@@ -35,7 +37,7 @@ export class RelayService implements OnApplicationBootstrap, BeforeApplicationSh
   onApplicationBootstrap(): void {
     const server = this.adapterHost.httpAdapter.getHttpServer() as Server;
     this.server = server;
-    this.hub = createTunnelHub({ config: this.config, logger: this.logger });
+    this.hub = createTunnelHub({ config: this.config, logger: this.logger, metrics: this.metrics });
     server.on('upgrade', this.onUpgrade);
   }
 
@@ -69,5 +71,10 @@ export class RelayService implements OnApplicationBootstrap, BeforeApplicationSh
   /** 供测试或诊断使用的活动隧道数。 */
   get activeTunnels(): number {
     return this.hub?.tunnels.size ?? 0;
+  }
+
+  /** Prometheus 文本格式指标；/metrics 控制器读取。 */
+  get metricsText(): string {
+    return (this.hub?.metrics ?? this.metrics).render();
   }
 }

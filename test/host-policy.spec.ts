@@ -1,7 +1,7 @@
 import { test } from 'vitest';
 import assert from 'node:assert/strict';
 
-import { canonicalizeHost, isHostAllowed, parseHostSuffixes } from '../src/host-policy.js';
+import { canonicalizeHost, isHostAllowed, parseHostSuffixes } from '../src/security/host-policy.js';
 
 test('canonicalizeHost: 规范化合法主机名，拒绝 IP、通配符和非法标签', () => {
   assert.equal(canonicalizeHost('WWW.QQ.COM.'), 'www.qq.com');

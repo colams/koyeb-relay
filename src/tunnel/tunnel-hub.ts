@@ -6,13 +6,48 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import type { RawData } from 'ws';
 
-import { LIMITS } from './config.js';
-import type { RelayConfig, RelayLimits } from './config.js';
-import { COLAMS_HEADER, colamsMatches, isColamsExemptPath } from './colams-gate.js';
-import { canonicalizeHost, isHostAllowed } from './host-policy.js';
-import { isPublicAddress } from './ip.js';
-import { createLogger } from './logger.js';
-import type { AppLogger, LogFields, LogLevel } from './logger.js';
+import { LIMITS } from '../config.js';
+import type { RelayConfig, RelayLimits } from '../config.js';
+import { COLAMS_HEADER, colamsMatches, isColamsExemptPath } from '../security/colams-gate.js';
+import { ConnectionLimiter, resolveClientIp } from '../gateway/connection-limits.js';
+import { connectViaHttpProxy, selectEgressProxy, shouldUseEgressProxy } from '../gateway/egress-proxy.js';
+import { canonicalizeHost, isHostAllowed } from '../security/host-policy.js';
+import { isPublicAddress } from '../security/ip.js';
+import { createLogger } from '../infra/logger.js';
+import type { AppLogger, LogFields, LogLevel } from '../infra/logger.js';
+import { Metrics } from '../infra/metrics.js';
+import { forwardUpgrade, resolveRegion } from '../gateway/region-router.js';
+
+/** 协议 v1 错误码到 WebSocket close code 的唯一映射（与 protocol-v1.json 的 errorCodes 对齐）。 */
+export const ERROR_CLOSE_CODES = {
+  HOST_NOT_ALLOWED: 1008,
+  PORT_NOT_ALLOWED: 1008,
+  DNS_FAILED: 1008,
+  PRIVATE_ADDRESS: 1008,
+  CONNECT_TIMEOUT: 1008,
+  CONNECT_FAILED: 1008,
+  HANDSHAKE_TIMEOUT: 1008,
+  INVALID_MESSAGE: 1002,
+  INVALID_JSON: 1002,
+  NOT_CONNECTED: 1002,
+  UNEXPECTED_TEXT: 1002,
+  TARGET_ERROR: 1011,
+  INTERNAL_ERROR: 1011,
+  BACKPRESSURE: 1013,
+} as const;
+
+export type TunnelErrorCode = keyof typeof ERROR_CLOSE_CODES;
+
+/** 正常关停使用的 close code；见协议规范「其它关闭码」。 */
+export const SHUTDOWN_CLOSE_CODE = 1001;
+/** 服务端发起 close 后等待对端完成 close 握手的兜底时长。 */
+export const CLOSE_HANDSHAKE_FALLBACK_MS = 2000;
+/** 目标有多个 DNS 结果时，第一个地址获得的连接预算比例。 */
+export const FIRST_ADDRESS_BUDGET_RATIO = 0.6;
+/** 可选会话粘性标识 Header；同一 sessionId 会选到同一上游出口代理。 */
+export const SESSION_HEADER = 'x-relay-session';
+export const MAX_SESSION_ID_LENGTH = 128;
+const SESSION_ID_RE = new RegExp(`^[\\x21-\\x7e]{1,${MAX_SESSION_ID_LENGTH}}$`);
 
 export type LookupRecord = { address: string; family?: number };
 export type LookupFn = (
@@ -27,6 +62,8 @@ export interface TunnelHubOptions {
   logger?: AppLogger;
   lookup?: LookupFn;
   connectTcp?: ConnectTcpFn;
+  metrics?: Metrics;
+  now?: () => number;
 }
 
 export interface TunnelHub {
@@ -35,8 +72,27 @@ export interface TunnelHub {
   logger: AppLogger;
   wss: WebSocketServer;
   tunnels: Set<WebSocket>;
+  metrics: Metrics;
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
   closeConnections(): void;
+}
+
+function registerHubMetrics(metrics: Metrics): void {
+  metrics.register('relay_connections_total', 'counter', 'Accepted WebSocket tunnel connections');
+  metrics.register('relay_connections_active', 'gauge', 'Currently active WebSocket tunnel connections');
+  metrics.register('relay_upgrade_rejections_total', 'counter', 'Rejected WebSocket upgrade requests by reason');
+  metrics.register('relay_tunnel_errors_total', 'counter', 'Tunnel errors by protocol error code');
+  metrics.register('relay_bytes_total', 'counter', 'Relayed bytes by direction');
+  metrics.register('relay_dns_lookups_total', 'counter', 'DNS lookups by result');
+  metrics.register('relay_connect_attempts_total', 'counter', 'Target TCP/IP connect attempts by result');
+  metrics.register('relay_heartbeat_timeouts_total', 'counter', 'Heartbeat timeouts that terminated connections');
+  metrics.register('relay_backpressure_events_total', 'counter', 'Backpressure events by kind');
+  metrics.register('relay_egress_proxy_connections_total', 'counter', 'Egress proxy CONNECT attempts by result');
+  metrics.set('relay_connections_active', {}, 0);
+}
+
+function normalizeSessionId(value: unknown): string | null {
+  return typeof value === 'string' && SESSION_ID_RE.test(value) ? value : null;
 }
 
 function timeoutError(): Error & { code: string } {
@@ -138,6 +194,7 @@ const STATUS_REASONS: Record<number, string> = {
   403: 'Forbidden',
   404: 'Not Found',
   426: 'Upgrade Required',
+  429: 'Too Many Requests',
   503: 'Service Unavailable',
 };
 
@@ -149,6 +206,29 @@ function rejectUpgrade(socket: Duplex, status: number, extraHeaders: Record<stri
     ...Object.entries(extraHeaders).map(([name, value]) => `${name}: ${value}`),
     'Connection: close',
     'Content-Type: text/plain; charset=utf-8',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+  ];
+  try {
+    socket.end(lines.join('\r\n') + '\r\n\r\n' + body);
+  } catch {
+    socket.destroy();
+  }
+}
+
+function rejectUpgradeJson(
+  socket: Duplex,
+  status: number,
+  reason: string,
+  payload: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+): void {
+  if (socket.destroyed) return;
+  const body = JSON.stringify(payload);
+  const lines = [
+    `HTTP/1.1 ${status} ${reason}`,
+    ...Object.entries(extraHeaders).map(([name, value]) => `${name}: ${value}`),
+    'Connection: close',
+    'Content-Type: application/json; charset=utf-8',
     `Content-Length: ${Buffer.byteLength(body)}`,
   ];
   try {
@@ -179,6 +259,13 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
   const logger = options.logger ?? createLogger(config.logLevel);
   const lookup = options.lookup ?? defaultLookup;
   const connectImpl = options.connectTcp ?? connectTcp;
+  const metrics = options.metrics ?? new Metrics();
+  registerHubMetrics(metrics);
+  const limiter = new ConnectionLimiter({
+    maxConnsPerIp: config.maxConnsPerIp,
+    ratePerMinute: config.connectRatePerMinute,
+    now: options.now,
+  });
 
   const tunnels = new Set<WebSocket>();
   const wss = new WebSocketServer({
@@ -192,10 +279,13 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
     // 先挂 error 监听，避免握手阶段 socket 出错变成未捕获异常。
     socket.on('error', (err: NodeJS.ErrnoException) => logger.debug('socket_error', { code: err.code ?? 'ERROR' }));
     const reqUrl = req.url ?? '/';
+    let parsedUrl: URL;
     let pathname: string;
     try {
-      pathname = new URL(reqUrl, 'http://relay.local').pathname;
+      parsedUrl = new URL(reqUrl, 'http://relay.local');
+      pathname = parsedUrl.pathname;
     } catch {
+      metrics.inc('relay_upgrade_rejections_total', { reason: 'invalid_url' });
       rejectUpgrade(socket, 400);
       return;
     }
@@ -203,17 +293,50 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
     // 与 HTTP 门禁一致：除 /healthz 外，所有 Upgrade 也先要求 X-Relay-Colams。
     if (!isColamsExemptPath(pathname) && !colamsMatches(req.headers[COLAMS_HEADER], config.colams)) {
       logger.warn('upgrade_rejected', { reason: 'invalid_colams' });
+      metrics.inc('relay_upgrade_rejections_total', { reason: 'invalid_colams' });
       rejectUpgrade(socket, 403);
       return;
     }
 
+    // 区域网关：与 Workers 版顺序一致，先过 colams，再按 ?<param>=<id> 转发给区域 relay。
+    const regionDecision = resolveRegion(parsedUrl, config.regionRouting);
+    if (regionDecision.kind === 'unknown') {
+      logger.warn('upgrade_rejected', { reason: 'unknown_region', region: regionDecision.region });
+      metrics.inc('relay_upgrade_rejections_total', { reason: 'unknown_region' });
+      rejectUpgradeJson(socket, 400, 'Bad Request', {
+        error: 'unknown_region',
+        region: regionDecision.region,
+        available: Object.keys(config.regionRouting.routes).sort(),
+      });
+      return;
+    }
+    const clientIp = resolveClientIp(
+      req.socket?.remoteAddress,
+      req.headers['x-forwarded-for'],
+      config.trustProxyHops,
+    );
+    if (regionDecision.kind === 'region') {
+      const permit = limiter.tryAcquire(clientIp);
+      if (!permit.ok) {
+        logger.warn('upgrade_rejected', { reason: permit.reason });
+        metrics.inc('relay_upgrade_rejections_total', { reason: permit.reason });
+        rejectUpgradeJson(socket, 429, 'Too Many Requests', { error: permit.reason }, { 'Retry-After': '60' });
+        return;
+      }
+      socket.once('close', permit.release);
+      forwardUpgrade(req, socket, head, regionDecision, config.regionRouting, logger);
+      return;
+    }
+
     if (pathname !== '/tunnel') {
+      metrics.inc('relay_upgrade_rejections_total', { reason: 'not_found' });
       rejectUpgrade(socket, 404);
       return;
     }
 
     if (config.token !== '' && !isAuthorizedHeader(req.headers.authorization, config.token)) {
       logger.warn('upgrade_rejected', { reason: 'unauthorized' });
+      metrics.inc('relay_upgrade_rejections_total', { reason: 'unauthorized' });
       rejectUpgrade(socket, 401, { 'WWW-Authenticate': 'Bearer' });
       return;
     }
@@ -221,14 +344,26 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
     // 只有 active conn 触发上限时拒绝。连接加入 tunnels 发生在 handleUpgrade 的回调里。
     if (tunnels.size >= config.maxConns) {
       logger.warn('upgrade_rejected', { reason: 'max_connections' });
+      metrics.inc('relay_upgrade_rejections_total', { reason: 'max_connections' });
       rejectUpgrade(socket, 503, { 'Retry-After': '5' });
       return;
     }
 
+    // 每 IP 并发与建连速率限制：只有通过了鉴权与全局并发检查的本地隧道才计数。
+    const permit = limiter.tryAcquire(clientIp);
+    if (!permit.ok) {
+      logger.warn('upgrade_rejected', { reason: permit.reason });
+      metrics.inc('relay_upgrade_rejections_total', { reason: permit.reason });
+      rejectUpgradeJson(socket, 429, 'Too Many Requests', { error: permit.reason }, { 'Retry-After': '60' });
+      return;
+    }
+    socket.once('close', permit.release);
+    const headerSessionId = normalizeSessionId(req.headers[SESSION_HEADER]);
+
     try {
       wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
         try {
-          handleConnection(ws);
+          handleConnection(ws, headerSessionId);
         } catch (err) {
           logger.error('connection_handler_error', { code: (err as NodeJS.ErrnoException).code ?? 'UNKNOWN' });
           ws.terminate();
@@ -240,18 +375,23 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
     }
   }
 
-  function handleConnection(ws: WebSocket): void {
+  function handleConnection(ws: WebSocket, headerSessionId: string | null): void {
     const connId = crypto.randomBytes(4).toString('hex');
     const openedAt = Date.now();
+    const awaitingDeadline = openedAt + limits.awaitingMaxLifetimeMs;
     tunnels.add(ws);
+    metrics.inc('relay_connections_total');
+    metrics.set('relay_connections_active', {}, tunnels.size);
 
     let phase: 'awaiting_connect' | 'connecting' | 'open' | 'closing' | 'closed' = 'awaiting_connect';
     let host: string | null = null;
     let port: number | null = null;
     let target: net.Socket | null = null;
     let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
+    let poolPingTimer: ReturnType<typeof setInterval> | null = null;
     let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
     let isAlive = true;
+    let sessionId = headerSessionId;
     // client → target 背压：数据入队等 target 'drain'，绝不 ws.pause()，
     // 否则 ws 会停止读取入站控制帧（pong），导致心跳误杀健康连接（F2）。
     let clientQueue: Buffer[] = [];
@@ -264,7 +404,30 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
 
     function clearTimers(): void {
       if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+      if (poolPingTimer) { clearInterval(poolPingTimer); poolPingTimer = null; }
       if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+    }
+
+    function stopAwaitingTimers(): void {
+      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+      if (poolPingTimer) { clearInterval(poolPingTimer); poolPingTimer = null; }
+    }
+
+    /** awaiting_connect 的空闲超时：每次收到 pong 后重新开始计时，但不会超过绝对最大存活时长。 */
+    function scheduleHandshakeTimeout(): void {
+      if (phase !== 'awaiting_connect') return;
+      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+      const remaining = awaitingDeadline - Date.now();
+      if (remaining <= 0) {
+        fail('HANDSHAKE_TIMEOUT', 'Awaiting connect exceeded max lifetime');
+        return;
+      }
+      handshakeTimer = setTimeout(() => {
+        if (phase !== 'awaiting_connect') return;
+        if (Date.now() >= awaitingDeadline) fail('HANDSHAKE_TIMEOUT', 'Awaiting connect exceeded max lifetime');
+        else fail('HANDSHAKE_TIMEOUT', 'No connect message received');
+      }, Math.min(limits.handshakeTimeoutMs, remaining));
+      handshakeTimer.unref?.();
     }
 
     function clearClientQueue(): void {
@@ -280,6 +443,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       clearClientQueue();
       if (target) { target.destroy(); target = null; }
       log('warn', 'tunnel_error', { code, message });
+      metrics.inc('relay_tunnel_errors_total', { code });
       try {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: 'error', code, message }));
@@ -291,7 +455,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         ws.terminate();
       }
       // 客户端不配合 close 握手时，最多等 2 秒强制清理。
-      const force = setTimeout(() => ws.terminate(), 2000);
+      const force = setTimeout(() => ws.terminate(), CLOSE_HANDSHAKE_FALLBACK_MS);
       force.unref?.();
     }
 
@@ -302,12 +466,12 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       clearClientQueue();
       try { ws.close(code, reason); } catch { ws.terminate(); }
       // 正常关闭也要兜底：对端迟迟不完成 close 握手时就强制断开。
-      const force = setTimeout(() => ws.terminate(), 2000);
+      const force = setTimeout(() => ws.terminate(), CLOSE_HANDSHAKE_FALLBACK_MS);
       force.unref?.();
     }
 
-    function fail(code: string, message: string, closeCode = 1008): void {
-      sendErrorAndClose(code, message, closeCode);
+    function fail(code: TunnelErrorCode, message: string): void {
+      sendErrorAndClose(code, message, ERROR_CLOSE_CODES[code]);
     }
 
     function cleanup(): void {
@@ -317,6 +481,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       clearClientQueue();
       if (target) { target.destroy(); target = null; }
       tunnels.delete(ws);
+      metrics.set('relay_connections_active', {}, tunnels.size);
       log('info', 'tunnel_closed', { durationMs: Date.now() - openedAt });
     }
 
@@ -347,12 +512,14 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         clientQueuedBytes += data.length;
         clientQueue.push(data);
         if (clientQueuedBytes > limits.clientQueueLimitBytes) {
-          fail('BACKPRESSURE', 'Client-to-target write queue exceeded limit', 1013);
+          metrics.inc('relay_backpressure_events_total', { kind: 'queue_limit' });
+          fail('BACKPRESSURE', 'Client-to-target write queue exceeded limit');
         }
         return;
       }
       if (target.write(data)) return;
       // 目标写缓冲已满：把后续数据留在队列，等待 'drain'，不暂停整个 WebSocket。
+      metrics.inc('relay_backpressure_events_total', { kind: 'target_write_false' });
       targetDrainWaiting = true;
       target.once('drain', () => {
         targetDrainWaiting = false;
@@ -362,22 +529,31 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
 
     function handleConnectMessage(data: Buffer, isBinary: boolean): void {
       if (isBinary) {
-        fail('INVALID_MESSAGE', 'First message must be a JSON text frame', 1002);
+        fail('INVALID_MESSAGE', 'First message must be a JSON text frame');
         return;
       }
       let message: unknown;
       try {
         message = JSON.parse(data.toString('utf8'));
       } catch {
-        fail('INVALID_JSON', 'First message must be valid JSON', 1002);
+        fail('INVALID_JSON', 'First message must be valid JSON');
         return;
       }
       if (!message || typeof message !== 'object' || Array.isArray(message) || (message as { type?: unknown }).type !== 'connect') {
-        fail('INVALID_MESSAGE', 'First message must be {"type":"connect","host":"...","port":443}', 1002);
+        fail('INVALID_MESSAGE', 'First message must be {"type":"connect","host":"...","port":443}');
         return;
       }
 
-      const connectMessage = message as { host?: unknown; port?: unknown };
+      const connectMessage = message as { host?: unknown; port?: unknown; sessionId?: unknown };
+      if (connectMessage.sessionId !== undefined) {
+        const candidate = normalizeSessionId(connectMessage.sessionId);
+        if (!candidate) {
+          fail('INVALID_MESSAGE', `sessionId must be 1-${MAX_SESSION_ID_LENGTH} printable non-space characters`);
+          return;
+        }
+        // 升级请求头 X-Relay-Session 优先；没有时才用 connect 帧里的 sessionId。
+        if (sessionId === null) sessionId = candidate;
+      }
       const normalizedHost = typeof connectMessage.host === 'string' ? canonicalizeHost(connectMessage.host) : null;
       // 拒绝时也要把合法规范化的域名/端口记进日志，便于按实际流量补白名单。
       if (normalizedHost) host = normalizedHost;
@@ -399,7 +575,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       host = normalizedHost;
       port = connectMessage.port as number;
       phase = 'connecting';
-      if (handshakeTimer) { clearTimeout(handshakeTimer); handshakeTimer = null; }
+      stopAwaitingTimers();
       log('info', 'connect_request');
       openTarget().catch((err: unknown) => {
         logger.error('connect_internal_error', {
@@ -408,7 +584,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
           port,
           code: (err as NodeJS.ErrnoException).code ?? 'UNKNOWN',
         });
-        fail('INTERNAL_ERROR', 'Internal relay error', 1011);
+        fail('INTERNAL_ERROR', 'Internal relay error');
       });
     }
 
@@ -420,6 +596,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         records = await withTimeout(lookup(host ?? '', { all: true, verbatim: true }), deadline - Date.now());
       } catch (err) {
         const error = err as NodeJS.ErrnoException;
+        metrics.inc('relay_dns_lookups_total', { result: 'failed' });
         log('warn', 'dns_lookup_failed', {
           durationMs: Date.now() - dnsStartedAt,
           code: error?.code ?? 'UNKNOWN',
@@ -431,6 +608,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       const dnsMs = Date.now() - dnsStartedAt;
       if (phase !== 'connecting') return;
       if (!Array.isArray(records) || records.length === 0) {
+        metrics.inc('relay_dns_lookups_total', { result: 'failed' });
         log('warn', 'dns_lookup_empty', { durationMs: dnsMs });
         fail('DNS_FAILED', 'Failed to resolve target host');
         return;
@@ -442,6 +620,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       }));
       log('debug', 'dns_lookup_ok', { durationMs: dnsMs, addressCount: records.length, addresses: resolved });
       if (records.length > limits.maxAddressesPerHost) {
+        metrics.inc('relay_dns_lookups_total', { result: 'failed' });
         log('warn', 'dns_too_many_addresses', {
           durationMs: dnsMs,
           addressCount: records.length,
@@ -451,6 +630,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         fail('DNS_FAILED', 'Too many DNS results for target host');
         return;
       }
+      metrics.inc('relay_dns_lookups_total', { result: 'ok' });
 
       const addresses: string[] = [];
       for (const record of records) {
@@ -474,9 +654,11 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
 
       let lastError: (Error & { code?: string }) | null = null;
       let attemptCount = 0;
+      const useProxy = shouldUseEgressProxy(host ?? '', config.egressProxies, config.egressProxyHosts);
+      const egressProxy = useProxy ? selectEgressProxy(config.egressProxies, sessionId) : null;
       // 第一个地址给足时间（总预算的 60%），后续地址平分剩余。
       // 避免多 IP 场景每个都分到很少时间、全部擦边超时。
-      const firstAttemptBudget = Math.max(1, Math.floor(limits.connectTimeoutMs * 0.6));
+      const firstAttemptBudget = Math.max(1, Math.floor(limits.connectTimeoutMs * FIRST_ADDRESS_BUDGET_RATIO));
       for (let i = 0; i < addresses.length; i += 1) {
         if (phase !== 'connecting') return;
         const remaining = deadline - Date.now();
@@ -488,8 +670,15 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         const attemptStartedAt = Date.now();
         let socket: net.Socket;
         try {
-          socket = await withConnectTimeout(connectImpl(addresses[i], port as number, attemptTimeout), attemptTimeout);
+          const dial = egressProxy !== null
+            ? connectViaHttpProxy(egressProxy, addresses[i], port as number, attemptTimeout)
+            : connectImpl(addresses[i], port as number, attemptTimeout);
+          socket = await withConnectTimeout(dial, attemptTimeout);
+          if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'ok' });
+          metrics.inc('relay_connect_attempts_total', { result: 'ok' });
         } catch (err) {
+          if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'failed' });
+          metrics.inc('relay_connect_attempts_total', { result: 'failed' });
           lastError = err as Error & { code?: string };
           log('debug', 'connect_attempt_failed', {
             address: addresses[i],
@@ -540,6 +729,7 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       socket.setNoDelay(true);
       socket.on('data', (chunk: Buffer) => {
         if (phase !== 'open' || ws.readyState !== WebSocket.OPEN) return;
+        metrics.inc('relay_bytes_total', { direction: 'target_to_client' }, chunk.length);
         // 按 32 KiB 切片，保证单条 WebSocket 消息不超过 maxPayload。
         for (let offset = 0; offset < chunk.length; offset += limits.maxPayloadBytes) {
           const frame = chunk.subarray(offset, offset + limits.maxPayloadBytes);
@@ -547,19 +737,26 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
             if (err) return;
             if (socket.isPaused() && ws.bufferedAmount <= limits.wsLowWaterBytes) socket.resume();
           });
+          // 每切片都检查高水线：大 chunk 不必整块排入 ws 缓冲后才暂停目标读取。
+          if (ws.bufferedAmount >= limits.wsHighWaterBytes && !socket.isPaused()) {
+            metrics.inc('relay_backpressure_events_total', { kind: 'ws_high_water' });
+            socket.pause();
+          }
         }
-        if (ws.bufferedAmount >= limits.wsHighWaterBytes) socket.pause();
       });
       socket.on('end', () => closeGracefully(1000, 'target ended'));
       socket.on('close', () => {
         if (phase === 'open' || phase === 'connecting') closeGracefully(1000, 'target closed');
       });
       socket.on('error', () => {
-        if (phase === 'open' || phase === 'connecting') fail('TARGET_ERROR', 'Target connection error', 1011);
+        if (phase === 'open' || phase === 'connecting') fail('TARGET_ERROR', 'Target connection error');
       });
     }
 
-    ws.on('pong', () => { isAlive = true; });
+    ws.on('pong', () => {
+      isAlive = true;
+      if (phase === 'awaiting_connect') scheduleHandshakeTimeout();
+    });
     ws.on('error', (err: Error) => log('warn', 'ws_error', { code: (err as NodeJS.ErrnoException).code ?? 'ERROR' }));
     ws.on('close', cleanup);
     ws.on('message', (data: RawData, isBinary: boolean) => {
@@ -569,25 +766,40 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         return;
       }
       if (phase === 'connecting') {
-        fail('NOT_CONNECTED', 'No messages are allowed before connected', 1002);
+        fail('NOT_CONNECTED', 'No messages are allowed before connected');
         return;
       }
       if (phase === 'open') {
         if (!isBinary) {
-          fail('UNEXPECTED_TEXT', 'Only binary frames are allowed after connected', 1002);
+          fail('UNEXPECTED_TEXT', 'Only binary frames are allowed after connected');
           return;
         }
         writeToTarget(buffer);
+        metrics.inc('relay_bytes_total', { direction: 'client_to_target' }, buffer.length);
       }
     });
 
-    handshakeTimer = setTimeout(() => fail('HANDSHAKE_TIMEOUT', 'No connect message received'), limits.handshakeTimeoutMs);
-    handshakeTimer.unref?.();
+    scheduleHandshakeTimeout();
+
+    // 握手阶段池保活：按 poolPingIntervalMs 发 ping，客户端的 pong 会重置空闲计时器；
+    // 绝对最长等待时间由 awaitingDeadline 限制，避免连接无限占用。
+    if (limits.poolPingIntervalMs > 0) {
+      poolPingTimer = setInterval(() => {
+        if (phase !== 'awaiting_connect' || ws.readyState !== WebSocket.OPEN) return;
+        if (Date.now() >= awaitingDeadline) {
+          fail('HANDSHAKE_TIMEOUT', 'Awaiting connect exceeded max lifetime');
+          return;
+        }
+        try { ws.ping(); } catch { ws.terminate(); }
+      }, limits.poolPingIntervalMs);
+      poolPingTimer.unref?.();
+    }
 
     heartbeatTimer = setInterval(() => {
       if (ws.readyState !== WebSocket.OPEN) return;
       if (!isAlive) {
         log('warn', 'heartbeat_timeout');
+        metrics.inc('relay_heartbeat_timeouts_total');
         ws.terminate();
         return;
       }
@@ -602,14 +814,14 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
   /** 正常关停时给现有隧道发 1001（Going Away）；HTTP server 的 close 由 Nest 负责。 */
   function closeConnections(): void {
     for (const ws of tunnels) {
-      try { ws.close(1001, 'server shutting down'); } catch { ws.terminate(); }
+      try { ws.close(SHUTDOWN_CLOSE_CODE, 'server shutting down'); } catch { ws.terminate(); }
       // 对端不配合 close 握手时最多等 2 秒，避免 server.close() 无限挂起。
       const force = setTimeout(() => {
         if (ws.readyState !== WebSocket.CLOSED) ws.terminate();
-      }, 2000);
+      }, CLOSE_HANDSHAKE_FALLBACK_MS);
       force.unref?.();
     }
   }
 
-  return { config, limits, logger, wss, tunnels, handleUpgrade, closeConnections };
+  return { config, limits, logger, wss, tunnels, metrics, handleUpgrade, closeConnections };
 }
