@@ -242,6 +242,8 @@ Koyeb 会注入 `$PORT`；`src/main.ts` 监听 `0.0.0.0:$PORT`。`Dockerfile` �
 
 仓库根自带 `Dockerfile` 与 `package.json`，Koyeb 选 Dockerfile builder 即可；不要选默认 Buildpack。
 
+若误用默认 Buildpack，仓库根的 `.npmrc`（`include=dev`）会保证生产模式下安装 devDependencies，避免 `nest build` 报 `nest: command not found`；`package.json` 的 `start` 直接运行 `dist/main.js`。`Dockerfile` 的 runtime 阶段用 `npm ci --omit=dev --include=prod` 覆盖该配置，仍只装生产依赖。
+
 环境变量的 **Name** 必须是 `RELAY_COLAMS`，不是 `x-relay-colams`。`x-relay-colams` 是 HTTP Header 名；Koyeb 会以 `must be a valid environment variable name` 拒绝含连字符的变量名。
 
 ### 用 Koyeb CLI 直接上传当前目录
