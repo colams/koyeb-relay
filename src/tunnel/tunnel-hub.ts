@@ -53,7 +53,7 @@ export const MESSAGE_TOO_BIG_CLOSE_CODE = 1009;
 export const SHUTDOWN_CLOSE_CODE = 1001;
 /** 服务端发起 close 后等待对端完成 close 握手的兜底时长。 */
 export const CLOSE_HANDSHAKE_FALLBACK_MS = 2000;
-/** 目标有多个 DNS 结果时，第一个地址获得的连接预算比例。 */
+/** 目标有多个 DNS 结果时，每个地址族拨号通道中第一个地址获得的连接预算比例。 */
 export const FIRST_ADDRESS_BUDGET_RATIO = 0.6;
 /** 可选会话粘性标识 Header；同一 sessionId 会选到同一上游出口代理。 */
 export const SESSION_HEADER = 'x-relay-session';
@@ -690,11 +690,20 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         streamError(stream, 'DNS_FAILED', 'Failed to resolve target host');
         return;
       }
-      // 优先 IPv4，IPv6 作为后备；每个地址平分剩余连接超时预算。
-      addresses.sort((a, b) => (net.isIP(a) === 4 ? 0 : 1) - (net.isIP(b) === 4 ? 0 : 1));
+      // Happy Eyeballs 地址排序：IPv4 / IPv6 交替排列（IPv4 先），保证截断到上限时两族地址都有代表，
+      // 后续 IPv4 与 IPv6 各走一条并行拨号通道。
+      const v4Addresses = addresses.filter((address) => net.isIP(address) === 4);
+      const v6Addresses = addresses.filter((address) => net.isIP(address) === 6);
+      const interleaved: string[] = [];
+      for (let i = 0; i < Math.max(v4Addresses.length, v6Addresses.length); i += 1) {
+        if (i < v4Addresses.length) interleaved.push(v4Addresses[i]);
+        if (i < v6Addresses.length) interleaved.push(v6Addresses[i]);
+      }
+      addresses.length = 0;
+      addresses.push(...interleaved);
       // CDN 常同时返回大量 A + AAAA（例如 9 个 IPv4 + 9 个 IPv6 = 18 条）。
       // 此时上面已经校验全部解析结果都是公网地址，不应因为记录多就判 DNS 失败：
-      // 优先保留 IPv4 并截断到上限，只限制实际连接尝试次数。
+      // 交替保留两族地址并截断到上限，只限制实际连接尝试次数。
       if (addresses.length > limits.maxAddressesPerHost) {
         streamLog(stream, 'warn', 'dns_too_many_addresses', {
           durationMs: dnsMs,
@@ -709,76 +718,125 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
 
       let lastError: (Error & { code?: string }) | null = null;
       let attemptCount = 0;
+      let winnerAddress: string | null = null;
       const useProxy = shouldUseEgressProxy(stream.host, config.egressProxies, config.egressProxyHosts);
       const egressProxy = useProxy ? selectEgressProxy(config.egressProxies, sessionId) : null;
-      // 第一个地址给足时间（总预算的 60%），后续地址平分剩余。
+      // 每条通道的第一个地址给足时间（总预算的 60%），同族后续地址平分剩余。
       const firstAttemptBudget = Math.max(1, Math.floor(limits.connectTimeoutMs * FIRST_ADDRESS_BUDGET_RATIO));
-      for (let i = 0; i < addresses.length; i += 1) {
-        if (stream.state !== 'opening') return;
-        const remainingMs = deadline - Date.now();
-        if (remainingMs <= 0) break;
-        const attemptTimeout = i === 0
-          ? Math.min(firstAttemptBudget, remainingMs)
-          : Math.max(1, Math.floor(remainingMs / (addresses.length - i)));
-        attemptCount += 1;
-        const attemptStartedAt = Date.now();
-        let socket: net.Socket;
-        try {
-          const dial = egressProxy !== null
-            ? connectViaHttpProxy(egressProxy, addresses[i], stream.port, attemptTimeout)
-            : connectImpl(addresses[i], stream.port, attemptTimeout);
-          socket = await withConnectTimeout(dial, attemptTimeout);
-          if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'ok' });
-          metrics.inc('relay_connect_attempts_total', { result: 'ok' });
-        } catch (err) {
-          if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'failed' });
-          metrics.inc('relay_connect_attempts_total', { result: 'failed' });
-          lastError = err as Error & { code?: string };
-          streamLog(stream, 'debug', 'connect_attempt_failed', {
-            address: addresses[i],
-            attempt: attemptCount,
-            attemptCount: addresses.length,
-            timeoutMs: attemptTimeout,
-            durationMs: Date.now() - attemptStartedAt,
-            code: lastError.code ?? 'UNKNOWN',
-            message: lastError.message,
-          });
-          continue;
-        }
-        if (stream.state !== 'opening' || ws.readyState !== WebSocket.OPEN) {
-          try { socket.destroy(); } catch {}
-          return;
-        }
 
-        stream.socket = socket;
-        stream.state = 'open';
-        attachTarget(stream, socket);
-        if (!sendJson({ type: 'opened', id: stream.id })) {
-          releaseStream(stream);
+      // Happy Eyeballs：IPv4 与 IPv6 各一条拨号通道并行竞速，任一通道先连上即使用。
+      // 双栈 CDN 域名常出现某一族地址从机房整体不可达：串行拨号要等前面 9 个 IPv4 全部
+      // 超时后才轮到 IPv6（实测 ~14s），容易拖过客户端超时表现为“无法访问”。
+      // 每条通道内部仍按 DNS 顺序尝试本族地址，并保留“首个地址 60% 预算、其余平分剩余”的语义。
+      const lanes: string[][] = [
+        addresses.filter((address) => net.isIP(address) === 4),
+        addresses.filter((address) => net.isIP(address) === 6),
+      ].filter((lane) => lane.length > 0);
+
+      let raceFinished = false;
+      let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+      let resolveRace: ((socket: net.Socket | null) => void) | null = null;
+      const race = new Promise<net.Socket | null>((resolve) => { resolveRace = resolve; });
+      const finishRace = (socket: net.Socket | null): void => {
+        if (raceFinished) {
+          if (socket) {
+            try { socket.destroy(); } catch {}
+          }
           return;
         }
-        streamLog(stream, 'info', 'connect_ok', {
+        raceFinished = true;
+        if (deadlineTimer) clearTimeout(deadlineTimer);
+        resolveRace?.(socket);
+      };
+      deadlineTimer = setTimeout(() => finishRace(null), Math.max(1, deadline - Date.now()));
+      deadlineTimer.unref?.();
+
+      const dialLane = async (lane: string[]): Promise<void> => {
+        for (let i = 0; i < lane.length; i += 1) {
+          if (raceFinished || stream.state !== 'opening') return;
+          const remainingMs = deadline - Date.now();
+          if (remainingMs <= 0) return;
+          const attemptTimeout = i === 0
+            ? Math.min(firstAttemptBudget, remainingMs)
+            : Math.max(1, Math.floor(remainingMs / (lane.length - i)));
+          const address = lane[i];
+          attemptCount += 1;
+          const attemptStartedAt = Date.now();
+          try {
+            const dial = egressProxy !== null
+              ? connectViaHttpProxy(egressProxy, address, stream.port, attemptTimeout)
+              : connectImpl(address, stream.port, attemptTimeout);
+            const socket = await withConnectTimeout(dial, attemptTimeout);
+            if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'ok' });
+            metrics.inc('relay_connect_attempts_total', { result: 'ok' });
+            if (raceFinished || stream.state !== 'opening') {
+              try { socket.destroy(); } catch {}
+              return;
+            }
+            winnerAddress = address;
+            finishRace(socket);
+            return;
+          } catch (err) {
+            if (useProxy) metrics.inc('relay_egress_proxy_connections_total', { result: 'failed' });
+            metrics.inc('relay_connect_attempts_total', { result: 'failed' });
+            lastError = err as Error & { code?: string };
+            streamLog(stream, 'debug', 'connect_attempt_failed', {
+              address,
+              attempt: attemptCount,
+              attemptCount: lane.length,
+              timeoutMs: attemptTimeout,
+              durationMs: Date.now() - attemptStartedAt,
+              code: lastError.code ?? 'UNKNOWN',
+              message: lastError.message,
+            });
+          }
+        }
+      };
+
+      let lanesLeft = lanes.length;
+      const laneTasks = lanes.map((lane) => dialLane(lane).finally(() => {
+        lanesLeft -= 1;
+        if (lanesLeft === 0) finishRace(null);
+      }));
+      void Promise.all(laneTasks).catch(() => {});
+
+      const socket = await race;
+      if (socket === null) {
+        if (stream.state !== 'opening') return;
+        // lastError 在拨号闭包里赋值，这里显式断言类型，避免 TS 把闭包外的变量收窄为初始值 null。
+        const failure = lastError as (Error & { code?: string }) | null;
+        streamLog(stream, 'warn', 'connect_attempts_exhausted', {
+          attemptCount,
+          addressCount: addresses.length,
+          lastCode: failure?.code ?? null,
+          lastMessage: failure?.message ?? null,
           durationMs: Date.now() - stream.startedAt,
-          address: addresses[i],
-          attempt: attemptCount,
-          attemptCount: addresses.length,
         });
+        if ((failure && failure.code === 'ETIMEDOUT') || Date.now() >= deadline) {
+          streamError(stream, 'CONNECT_TIMEOUT', 'Timed out connecting to target');
+        } else {
+          streamError(stream, 'CONNECT_FAILED', 'Could not connect to target');
+        }
+        return;
+      }
+      if (stream.state !== 'opening' || ws.readyState !== WebSocket.OPEN) {
+        try { socket.destroy(); } catch {}
         return;
       }
 
-      if (stream.state !== 'opening') return;
-      streamLog(stream, 'warn', 'connect_attempts_exhausted', {
-        attemptCount,
-        addressCount: addresses.length,
-        lastCode: lastError?.code ?? null,
-        lastMessage: lastError?.message ?? null,
-        durationMs: Date.now() - stream.startedAt,
-      });
-      if ((lastError && lastError.code === 'ETIMEDOUT') || Date.now() >= deadline) {
-        streamError(stream, 'CONNECT_TIMEOUT', 'Timed out connecting to target');
-      } else {
-        streamError(stream, 'CONNECT_FAILED', 'Could not connect to target');
+      stream.socket = socket;
+      stream.state = 'open';
+      attachTarget(stream, socket);
+      if (!sendJson({ type: 'opened', id: stream.id })) {
+        releaseStream(stream);
+        return;
       }
+      streamLog(stream, 'info', 'connect_ok', {
+        durationMs: Date.now() - stream.startedAt,
+        address: winnerAddress,
+        attempt: attemptCount,
+        attemptCount: addresses.length,
+      });
     }
 
     function handleOpen(message: Record<string, unknown>): void {

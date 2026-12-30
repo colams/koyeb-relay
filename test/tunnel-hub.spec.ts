@@ -523,7 +523,7 @@ test('PRIVATE_ADDRESS 拒绝时日志带完整 DNS 解析结果、blocked 地址
   ws.terminate();
 });
 
-test('DNS 结果超过上限时按 IPv4 优先截断，不返回 DNS_FAILED', async () => {
+test('DNS 结果超过上限时按 IPv4/IPv6 交替保留并截断，不返回 DNS_FAILED', async () => {
   const records: LookupRecord[] = [
     ...Array.from({ length: 9 }, (_, i) => ({ address: '93.184.216.' + (i + 1), family: 4 })),
     ...Array.from({ length: 9 }, (_, i) => ({
@@ -544,12 +544,58 @@ test('DNS 结果超过上限时按 IPv4 优先截断，不返回 DNS_FAILED', as
 
   await openError(ws, messages, 1, 'www.qq.com', 443, 'CONNECT_FAILED');
   assert.equal(calls.length, LIMITS.maxAddressesPerHost, '超过上限的地址不应全部尝试');
+  const called = calls.map((call) => call.address);
+  assert.equal(new Set(called).size, LIMITS.maxAddressesPerHost, '同一地址不重复尝试');
   assert.deepEqual(
-    calls.slice(0, 9).map((call) => call.address),
-    records.slice(0, 9).map((record) => record.address),
-    '应先尝试全部 IPv4 地址',
+    called.filter((address) => net.isIP(address) === 4),
+    records.slice(0, 8).map((record) => record.address),
+    'IPv4 通道按 DNS 顺序尝试前 8 个 IPv4 地址',
   );
-  assert.equal(calls[9].address, records[9].address, '剩余名额按原顺序保留 IPv6');
+  assert.deepEqual(
+    called.filter((address) => net.isIP(address) === 6),
+    records.slice(9, 17).map((record) => record.address),
+    'IPv6 通道按 DNS 顺序尝试前 8 个 IPv6 地址，与 IPv4 交替占满 16 个名额',
+  );
+  ws.terminate();
+});
+
+test('Happy Eyeballs：IPv6 通道先连上时不等待 IPv4 通道超时', async () => {
+  const echo = await startEcho();
+  const records: LookupRecord[] = [
+    { address: '93.184.216.10', family: 4 },
+    { address: '93.184.216.11', family: 4 },
+    { address: '2606:2800:220:1:248:1893:25c8:0001', family: 6 },
+    { address: '2606:2800:220:1:248:1893:25c8:0002', family: 6 },
+  ];
+  const calls: string[] = [];
+  const relay = await startRelay({
+    lookup: async () => records,
+    connectTcp: (address, _port, _timeoutMs) => {
+      calls.push(address);
+      if (net.isIP(address) === 6) {
+        return new Promise((resolve, reject) => {
+          setTimeout(() => {
+            const socket = net.connect({ host: '127.0.0.1', port: echo.port });
+            socket.once('connect', () => resolve(socket));
+            socket.once('error', reject);
+          }, 20);
+        });
+      }
+      // IPv4 通道始终挂起，模拟从机房到 IPv4 地址黑洞（既不成功也不立即拒绝）。
+      return new Promise<net.Socket>(() => {});
+    },
+    limits: { ...LIMITS, connectTimeoutMs: 2000, handshakeTimeoutMs: 1000, pingIntervalMs: 5000 },
+  });
+  const ws = await openAuthorized(relay.wsUrl);
+  const messages = createMessageQueue(ws);
+
+  const started = Date.now();
+  await openOk(ws, messages, 1, 'www.qq.com', 443);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 600, 'IPv6 已连通，不应等待 IPv4 首个地址 1.2s 预算耗尽（实际 ' + elapsed + 'ms）');
+  assert.ok(calls.includes(records[2].address), 'IPv6 通道应已发起连接');
+  sendData(ws, 1, 'via-ipv6');
+  assert.equal((await expectData(messages, 1)).toString(), 'via-ipv6');
   ws.terminate();
 });
 
