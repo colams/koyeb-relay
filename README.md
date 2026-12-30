@@ -41,7 +41,7 @@ Koyeb Web Service 端：在 443 上接受 WebSocket `/tunnel`，经 `X-Relay-Col
   src/infra/
     logger.ts                        一行一条 JSON 日志
     metrics.ts                       Prometheus 文本指标注册表
-  test/*.spec.ts                     Vitest：12 个文件、95 项测试
+  test/*.spec.ts                     Vitest：12 个文件、97 项测试
   docs/                              使用、协议、优化、客户端配置与历史文档
   Dockerfile                         多阶段构建
 ~~~
@@ -62,7 +62,7 @@ curl -sS http://127.0.0.1:8000/api-json | jq '.info.title'
 开发时可用 `npm run start:dev`。只有 `RELAY_COLAMS` 是建议设置的；不设 `RELAY_TOKEN` 时只靠 `X-Relay-Colams` 门禁。
 
 ~~~bash
-npm test               # 95 项，12 个文件，不需要外网
+npm test               # 97 项，12 个文件，不需要外网
 npm run typecheck      # tsc --noEmit（src + test）
 npm run build && npm run bench   # 可选：本地离线吞吐压测（scripts/load-bench.mjs）
 npm run contract:check # 可选：校验三仓库 protocol.json / security-vectors.json 逐字节一致
@@ -163,7 +163,7 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 | --- | --- |
 | `HOST_NOT_ALLOWED` | host 非法（IP 字面量 / 格式不合法），或设置了 `RELAY_ALLOWED_HOSTS` 清单且 host 不在其中 |
 | `PORT_NOT_ALLOWED` | 端口不在 `RELAY_ALLOWED_PORTS` 内 |
-| `DNS_FAILED` | DNS 失败、超时、无结果或结果过多（> 16 条） |
+| `DNS_FAILED` | DNS 失败、超时或无结果（结果超过上限时按 IPv4 优先截断，不会因此报错） |
 | `PRIVATE_ADDRESS` | DNS 的任一解析结果不是公网地址（整条流拒绝） |
 | `CONNECT_TIMEOUT` | 目标 TCP 连接在 15s 总预算内未成功（每条流独立预算） |
 | `CONNECT_FAILED` | 目标 TCP 连接失败（非超时） |
@@ -196,7 +196,7 @@ qq.com,gtimg.com,gtimg.cn,qlogo.cn,weixin.qq.com,weixin.com,wechat.com,qpic.cn,t
 | `dns_lookup_ok` | debug | `addresses:[{address,family}]`, `addressCount`, `durationMs` | DNS 解析成功，记录完整结果 |
 | `dns_lookup_failed` | warn | `code`, `message`, `durationMs` | DNS 抛错 / 超时（如 `ENOTFOUND`、`ETIMEDOUT`） |
 | `dns_lookup_empty` | warn | `durationMs` | 解析结果为空 |
-| `dns_too_many_addresses` | warn | `addresses`, `addressCount`, `maxAddressesPerHost` | 结果超过上限 |
+| `dns_too_many_addresses` | warn | `addresses`, `addressCount`, `uniqueAddressCount`, `maxAddressesPerHost`, `selected` | 结果超过上限；已校验全部结果为公网，按 IPv4 优先截断到上限 |
 | `private_address_rejected` | warn | `addresses`（完整解析结果）, `blocked`（被判非公网的项）, `addressCount`, `durationMs` | 触发 `PRIVATE_ADDRESS`；`addresses` 里就是 relay 实际拿到的 IP |
 | `connect_attempt_failed` | debug | `address`, `attempt`, `attemptCount`, `timeoutMs`, `durationMs`, `code`, `message` | 单个地址连接失败 |
 | `connect_attempts_exhausted` | warn | `attemptCount`, `addressCount`, `lastCode`, `lastMessage`, `durationMs` | 所有地址都试完，随后发 `CONNECT_TIMEOUT` / `CONNECT_FAILED` |

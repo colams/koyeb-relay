@@ -668,17 +668,6 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
         family: record?.family ?? null,
       }));
       streamLog(stream, 'debug', 'dns_lookup_ok', { durationMs: dnsMs, addressCount: records.length, addresses: resolved });
-      if (records.length > limits.maxAddressesPerHost) {
-        metrics.inc('relay_dns_lookups_total', { result: 'failed' });
-        streamLog(stream, 'warn', 'dns_too_many_addresses', {
-          durationMs: dnsMs,
-          addressCount: records.length,
-          maxAddressesPerHost: limits.maxAddressesPerHost,
-          addresses: resolved,
-        });
-        streamError(stream, 'DNS_FAILED', 'Too many DNS results for target host');
-        return;
-      }
       metrics.inc('relay_dns_lookups_total', { result: 'ok' });
 
       const addresses: string[] = [];
@@ -703,6 +692,20 @@ export function createTunnelHub(options: TunnelHubOptions): TunnelHub {
       }
       // 优先 IPv4，IPv6 作为后备；每个地址平分剩余连接超时预算。
       addresses.sort((a, b) => (net.isIP(a) === 4 ? 0 : 1) - (net.isIP(b) === 4 ? 0 : 1));
+      // CDN 常同时返回大量 A + AAAA（例如 9 个 IPv4 + 9 个 IPv6 = 18 条）。
+      // 此时上面已经校验全部解析结果都是公网地址，不应因为记录多就判 DNS 失败：
+      // 优先保留 IPv4 并截断到上限，只限制实际连接尝试次数。
+      if (addresses.length > limits.maxAddressesPerHost) {
+        streamLog(stream, 'warn', 'dns_too_many_addresses', {
+          durationMs: dnsMs,
+          addressCount: records.length,
+          uniqueAddressCount: addresses.length,
+          maxAddressesPerHost: limits.maxAddressesPerHost,
+          addresses: resolved,
+          selected: addresses.slice(0, limits.maxAddressesPerHost),
+        });
+        addresses.length = limits.maxAddressesPerHost;
+      }
 
       let lastError: (Error & { code?: string }) | null = null;
       let attemptCount = 0;

@@ -523,6 +523,57 @@ test('PRIVATE_ADDRESS 拒绝时日志带完整 DNS 解析结果、blocked 地址
   ws.terminate();
 });
 
+test('DNS 结果超过上限时按 IPv4 优先截断，不返回 DNS_FAILED', async () => {
+  const records: LookupRecord[] = [
+    ...Array.from({ length: 9 }, (_, i) => ({ address: '93.184.216.' + (i + 1), family: 4 })),
+    ...Array.from({ length: 9 }, (_, i) => ({
+      address: '2606:2800:220:1:248:1893:25c8:' + (i + 1).toString(16).padStart(4, '0'),
+      family: 6,
+    })),
+  ];
+  const calls: Array<{ address: string; port: number; timeoutMs: number }> = [];
+  const relay = await startRelay({
+    lookup: async () => records,
+    connectTcp: async (address, port, timeoutMs) => {
+      calls.push({ address, port, timeoutMs });
+      throw Object.assign(new Error('refused'), { code: 'ECONNREFUSED' });
+    },
+  });
+  const ws = await openAuthorized(relay.wsUrl);
+  const messages = createMessageQueue(ws);
+
+  await openError(ws, messages, 1, 'www.qq.com', 443, 'CONNECT_FAILED');
+  assert.equal(calls.length, LIMITS.maxAddressesPerHost, '超过上限的地址不应全部尝试');
+  assert.deepEqual(
+    calls.slice(0, 9).map((call) => call.address),
+    records.slice(0, 9).map((record) => record.address),
+    '应先尝试全部 IPv4 地址',
+  );
+  assert.equal(calls[9].address, records[9].address, '剩余名额按原顺序保留 IPv6');
+  ws.terminate();
+});
+
+test('超过上限的 DNS 结果中只要含私网地址仍整单拒绝', async () => {
+  const records: LookupRecord[] = [
+    ...Array.from({ length: 17 }, (_, i) => ({ address: '93.184.216.' + (i + 1), family: 4 })),
+    { address: '127.0.0.1', family: 4 },
+  ];
+  let connectCalls = 0;
+  const relay = await startRelay({
+    lookup: async () => records,
+    connectTcp: async () => {
+      connectCalls += 1;
+      throw new Error('不应 connect');
+    },
+  });
+  const ws = await openAuthorized(relay.wsUrl);
+  const messages = createMessageQueue(ws);
+
+  await openError(ws, messages, 1, 'www.qq.com', 443, 'PRIVATE_ADDRESS');
+  assert.equal(connectCalls, 0);
+  ws.terminate();
+});
+
 test('DNS 失败与连接失败会记录错误码、地址尝试，且都是流级错误', async () => {
   const { logger, events } = captureLogger();
   let mode = 'dns';
